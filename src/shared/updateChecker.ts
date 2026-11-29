@@ -6,7 +6,7 @@ const CACHE_FILE = path.join(os.homedir(), '.localcode', 'update-cache.json')
 const CHECK_INTERVAL = 1000 * 60 * 60 * 6  // 6 hours
 
 const NPM_PACKAGE  = 'localcode-agent'
-const GITHUB_REPO  = 'lsheasel/LocalCode'
+const GITHUB_REPO  = 'LocalCode-AI/LocalCode'
 /**
  * New versions are published as GitHub releases with the npm package
  * attached (.github/workflows/release-tarball.yml). This URL always points at
