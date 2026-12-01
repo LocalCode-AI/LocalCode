@@ -93,6 +93,7 @@ export interface AppConfig {
   workspaceDir: string
   trustedPaths: string[]   // paths where write ops are auto-approved (+ all subpaths)
   disabledPlugins: string[]
+  skills?: { disabled?: string[] }
   debugMode?: boolean
   /** Terminal UI. Unset means on. */
   ui?: {
@@ -105,6 +106,10 @@ export interface AppConfig {
   discord?: { enabled?: boolean }
   /** Look for a new version at start. Unset means on. */
   updates?: { check?: boolean }
+  /** Chats on the agent hub, so other agents on this computer can message them. Unset means on. */
+  hub?: { enabled?: boolean }
+  /** Other coding agents LocalCode can start over ACP (agent_start), by name: replaces the built-in command. */
+  agents?: { commands?: Record<string, { command: string; args?: string[] }> }
   /** Language servers for lsp_hover / lsp_definition. */
   lsp?: {
     /** Install a missing language server on first use. Unset means on. */

@@ -1,4 +1,4 @@
-import { exec } from 'child_process'
+import { execFile } from 'child_process'
 import { promisify } from 'util'
 import { readFile, unlink } from 'fs/promises'
 import { existsSync } from 'fs'
@@ -8,7 +8,7 @@ import { ToolResult } from '../../shared/types'
 import { decodeContent } from './decoders'
 import { getAppVersion } from '../../shared/version'
 
-const execAsync = promisify(exec)
+const execFileAsync = promisify(execFile)
 const appVersion = getAppVersion()
 const userAgent = `Mozilla/5.0 (compatible; LocalCode/${appVersion})`
 
@@ -38,32 +38,35 @@ export async function webFetchTool(url: string, format: string): Promise<ToolRes
   if (isLocalPath) {
     return { success: false, output: '', error: `"${url}" is a local path. Use read_file to read local files.` }
   }
-  if (!url.startsWith('http://') && !url.startsWith('https://')) {
-    return { success: false, output: '', error: 'URL must start with http:// or https://' }
-  }
+  const checked = webUrl(url)
+  if ('error' in checked) return { success: false, output: '', error: checked.error }
+  const href = checked.href
 
   const chrome = findChrome()
   const tmpPng = join(os.tmpdir(), `localcode_web_${Date.now()}.png`)
 
   if (chrome) {
     try {
-      const flags = [
+      // No shell: the URL is one argument, so nothing in it can run as a command.
+      const args = [
         '--headless=new',
         '--disable-gpu',
-        '--no-sandbox',
+        // The page the model picked stays in Chrome's sandbox. Only root on Linux
+        // (a container) needs it off: Chrome refuses to start there otherwise.
+        ...(process.platform === 'linux' && process.getuid?.() === 0 ? ['--no-sandbox'] : []),
         '--disable-dev-shm-usage',
-        `--screenshot="${tmpPng}"`,
+        `--screenshot=${tmpPng}`,
         '--window-size=1280,900',
         '--hide-scrollbars',
-        `"${url}"`,
-      ].join(' ')
-      await execAsync(`"${chrome}" ${flags}`, { timeout: 20000 })
+        href,
+      ]
+      await execFileAsync(chrome, args, { timeout: 20000, windowsHide: true })
 
       const imgBuf = await readFile(tmpPng)
       const imgB64 = imgBuf.toString('base64')
       await unlink(tmpPng).catch(() => {})
 
-      const { text } = await fetchPageContent(url, format)
+      const { text } = await fetchPageContent(href, format)
       return {
         success: true,
         output: `[screenshot taken] ${url}\n\n${text.slice(0, 8000)}`,
@@ -75,11 +78,23 @@ export async function webFetchTool(url: string, format: string): Promise<ToolRes
   }
 
   try {
-    const { text } = await fetchPageContent(url, format)
+    const { text } = await fetchPageContent(href, format)
     return { success: true, output: `[no browser found — text only] ${url}\n\n${text.slice(0, 20000)}` }
   } catch (err) {
     return { success: false, output: '', error: friendlyFetchError(err, url) }
   }
+}
+
+/**
+ * A URL web_fetch may open: http or https, parsed by the URL parser, with no
+ * white space or control characters. `href` is the parsed form it then uses.
+ */
+export function webUrl(url: string): { href: string } | { error: string } {
+  if (/[\s\u0000-\u001f\u007f]/.test(url)) return { error: 'The URL contains spaces or control characters.' }
+  let parsed: URL
+  try { parsed = new URL(url) } catch { return { error: 'Not a valid URL.' } }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return { error: 'URL must start with http:// or https://' }
+  return { href: parsed.href }
 }
 
 function friendlyFetchError(err: unknown, url: string): string {

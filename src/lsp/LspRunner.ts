@@ -1,8 +1,9 @@
-import { existsSync } from 'fs'
+import { accessSync, constants, existsSync, statSync } from 'fs'
 import { readdir } from 'fs/promises'
-import { join, resolve } from 'path'
+import { delimiter, extname, isAbsolute, join, relative, resolve } from 'path'
 import { exec } from 'child_process'
 import { promisify } from 'util'
+import { ConfigManager } from '../config/ConfigManager'
 
 const execAsync = promisify(exec)
 
@@ -19,7 +20,81 @@ export interface LspResult {
   diagnostics: Diagnostic[]
   tool: string
   error?: string
+  /** Checkers that did not run, each as "tool: why". */
+  skipped?: string[]
 }
+
+export interface LspOptions {
+  /** Whether the project's own programs may run. Default: whether you trust the folder. */
+  trusted?: boolean
+}
+
+/** How a skipped checker is reported. */
+export const skippedNote = (skipped: string[]) => `Skipped ${skipped.join('; ')}.`
+
+const NOT_TRUSTED = 'it would run code from this project, and the folder is not trusted (/trust . trusts it)'
+
+const skip = (tool: string, why = NOT_TRUSTED): LspResult => ({ diagnostics: [], tool: 'none', skipped: [`${tool}: ${why}`] })
+
+/**
+ * How the checkers are started. In a folder you trust: as always, the
+ * project's own copies included (npx, ./gradlew, bundle exec). Elsewhere a
+ * checker runs only from a folder on PATH outside the project, by its full
+ * path, and the ones that run project code (build scripts, config files that
+ * are code) do not run at all.
+ */
+interface Runner {
+  trusted: boolean
+  /** The command for `name` (quoted), or null when it may not or cannot run. */
+  bin(name: string): string | null
+  env?: NodeJS.ProcessEnv
+}
+
+/** Whether `dir` is `root` or inside it. Case-insensitive on Windows, like path.relative there. */
+function inside(dir: string, root: string): boolean {
+  const rel = relative(root, dir)
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+}
+
+/** PATH without relative entries and without any folder of the project. */
+function outsidePath(workDir: string): string[] {
+  return (process.env.PATH ?? '').split(delimiter).filter((d) => d && isAbsolute(d) && !inside(resolve(d), workDir))
+}
+
+function untrustedRunner(workDir: string): Runner {
+  const dirs = outsidePath(workDir)
+  const win = process.platform === 'win32'
+  const exts = win ? (process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean) : ['']
+  const runnable = (p: string) => {
+    try {
+      if (!statSync(p).isFile()) return false
+      if (!win) accessSync(p, constants.X_OK)
+      return true
+    } catch { return false }
+  }
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  // Windows spells it Path; a second PATH key would leave the child guessing.
+  const pathKey = Object.keys(env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH'
+  env[pathKey] = dirs.join(delimiter)
+  // cmd.exe looks in the current folder before PATH, also for the `node` an npm shim starts.
+  env.NoDefaultCurrentDirectoryInExePath = '1'
+  return {
+    trusted: false,
+    env,
+    bin: (name) => {
+      for (const dir of dirs) {
+        const found = (extname(name) ? [''] : exts).map((e) => join(dir, name + e)).find(runnable)
+        if (found) return quotable(found) ? `"${found}"` : null
+      }
+      return null
+    },
+  }
+}
+
+const trustedRunner: Runner = { trusted: true, bin: (name) => name }
+
+/** The exec options for a checker: the folder, the time limit and, untrusted, the cleaned environment. */
+const opts = (r: Runner, cwd: string, timeout: number) => ({ cwd, timeout, ...(r.env ? { env: r.env } : {}) })
 
 // ── ESLint config detection (legacy .eslintrc* and new flat eslint.config.*) ──
 function hasEslintConfig(workDir: string): boolean {
@@ -38,26 +113,47 @@ async function hasDotNet(workDir: string): Promise<boolean> {
   } catch { return false }
 }
 
-export async function lspCheck(workDir: string, targetPath?: string): Promise<LspResult> {
+/**
+ * The checkers run through a shell with the path in double quotes. A path
+ * with a character a shell still reads there (a quote, $, a backtick, %, !,
+ * a backslash outside Windows) or a control character is never passed on.
+ */
+function quotable(p: string): boolean {
+  for (const ch of p) {
+    const c = ch.codePointAt(0)!
+    if (c < 0x20 || c === 0x7f || '"$`%!'.includes(ch)) return false
+    if (c === 0x5c && process.platform !== 'win32') return false // 0x5c is the backslash
+  }
+  return true
+}
+
+export async function lspCheck(workDir: string, targetPath?: string, options: LspOptions = {}): Promise<LspResult> {
   const target = targetPath ? resolve(workDir, targetPath) : undefined
+  if (target && !quotable(target)) {
+    return { diagnostics: [], tool: 'none', error: 'This path cannot be checked: it has characters a shell would run as code.' }
+  }
+  const trusted = options.trusted ?? ConfigManager.getInstance().isTrusted(workDir)
+  const r = trusted ? trustedRunner : untrustedRunner(workDir)
   const results: LspResult[] = []
 
   // ── TypeScript / JavaScript ───────────────────────────────────────────────────
+  // ESLint loads its config and plugins, which are code: only in a trusted folder.
   if (existsSync(join(workDir, 'tsconfig.json'))) {
-    results.push(await runTsc(workDir, target))
-    if (hasEslintConfig(workDir)) results.push(await runEslint(workDir, target))
+    results.push(await runTsc(r, workDir, target))
+    if (hasEslintConfig(workDir)) results.push(trusted ? await runEslint(workDir, target) : skip('eslint'))
   } else if (hasEslintConfig(workDir)) {
-    results.push(await runEslint(workDir, target))
+    results.push(trusted ? await runEslint(workDir, target) : skip('eslint'))
   }
 
   // ── Rust ──────────────────────────────────────────────────────────────────────
+  // cargo check builds and runs build.rs and proc macros.
   if (existsSync(join(workDir, 'Cargo.toml'))) {
-    results.push(await runCargo(workDir))
+    results.push(trusted ? await runCargo(workDir) : skip('cargo check'))
   }
 
   // ── Go ────────────────────────────────────────────────────────────────────────
   if (existsSync(join(workDir, 'go.mod'))) {
-    results.push(await runGoVet(workDir, target))
+    results.push(await runGoVet(r, workDir, target))
   }
 
   // ── Python ────────────────────────────────────────────────────────────────────
@@ -66,32 +162,34 @@ export async function lspCheck(workDir: string, targetPath?: string): Promise<Ls
     existsSync(join(workDir, 'setup.py')) ||
     existsSync(join(workDir, 'requirements.txt'))
   ) {
-    results.push(await runPython(workDir, target))
+    results.push(await runPython(r, workDir, target))
   }
 
   // ── Ruby ──────────────────────────────────────────────────────────────────────
+  // bundle exec runs the Gemfile, and .rubocop.yml can require Ruby files.
   if (existsSync(join(workDir, 'Gemfile'))) {
-    results.push(await runRubocop(workDir, target))
+    results.push(trusted ? await runRubocop(workDir, target) : skip('rubocop'))
   }
 
   // ── PHP ───────────────────────────────────────────────────────────────────────
   if (existsSync(join(workDir, 'composer.json'))) {
-    results.push(await runPhpLint(workDir, target))
+    results.push(await runPhpLint(r, workDir, target))
   }
 
   // ── Java (Maven) ──────────────────────────────────────────────────────────────
+  // The build files below run plugins and scripts the project chooses.
   if (existsSync(join(workDir, 'pom.xml'))) {
-    results.push(await runMaven(workDir))
+    results.push(trusted ? await runMaven(workDir) : skip('mvn compile'))
   }
 
   // ── Kotlin / Java (Gradle) ───────────────────────────────────────────────────
   if (existsSync(join(workDir, 'build.gradle')) || existsSync(join(workDir, 'build.gradle.kts'))) {
-    results.push(await runGradle(workDir))
+    results.push(trusted ? await runGradle(workDir) : skip('gradle compile'))
   }
 
   // ── C# / F# (.NET) ───────────────────────────────────────────────────────────
   if (await hasDotNet(workDir)) {
-    results.push(await runDotnet(workDir))
+    results.push(trusted ? await runDotnet(workDir) : skip('dotnet build'))
   }
 
   if (results.length === 0) {
@@ -106,28 +204,36 @@ export async function lspCheck(workDir: string, targetPath?: string): Promise<Ls
   const combined: Diagnostic[] = []
   const tools: string[] = []
   const errors: string[] = []
+  const skipped: string[] = []
 
   for (const r of results) {
     combined.push(...r.diagnostics)
     if (r.tool !== 'none') tools.push(r.tool)
     if (r.error && r.diagnostics.length === 0) errors.push(r.error)
+    skipped.push(...(r.skipped ?? []))
   }
 
+  // Nothing ran at all: why is the answer.
+  if (tools.length === 0 && skipped.length > 0) errors.push(skippedNote(skipped))
   return {
     diagnostics: combined,
     tool: tools.join(' + ') || 'none',
     error: errors.length > 0 && combined.length === 0 ? errors.join('; ') : undefined,
+    ...(skipped.length > 0 ? { skipped } : {}),
   }
 }
 
 // ── Runners ───────────────────────────────────────────────────────────────────
 
-async function runTsc(workDir: string, targetFile?: string): Promise<LspResult> {
+async function runTsc(r: Runner, workDir: string, targetFile?: string): Promise<LspResult> {
+  // npx would run the project's own typescript; untrusted, only one installed elsewhere runs.
+  const tsc = r.trusted ? 'npx --yes tsc' : r.bin('tsc')
+  if (!tsc) return skip('tsc', 'no tsc is installed outside this project, and the project\'s own runs only in a trusted folder (/trust . trusts it)')
   try {
     const extra = targetFile ? `"${targetFile}"` : ''
     const { stdout } = await execAsync(
-      `npx --yes tsc --noEmit --pretty false ${extra} 2>&1 || true`,
-      { cwd: workDir, timeout: 30000 },
+      `${tsc} --noEmit --pretty false ${extra} 2>&1 || true`,
+      opts(r, workDir, 30000),
     )
     return { diagnostics: parseTsc(stdout), tool: 'tsc' }
   } catch (e) {
@@ -147,12 +253,14 @@ async function runCargo(workDir: string): Promise<LspResult> {
   }
 }
 
-async function runGoVet(workDir: string, targetFile?: string): Promise<LspResult> {
+async function runGoVet(r: Runner, workDir: string, targetFile?: string): Promise<LspResult> {
+  const go = r.bin('go')
+  if (!go) return skip('go vet', 'go is not installed outside this project')
   try {
     const target = targetFile ? `"${targetFile}"` : './...'
     const { stdout, stderr } = await execAsync(
-      `go vet ${target} 2>&1 || true`,
-      { cwd: workDir, timeout: 30000 },
+      `${go} vet ${target} 2>&1 || true`,
+      opts(r, workDir, 30000),
     )
     return { diagnostics: parseGoVet(stdout + stderr), tool: 'go vet' }
   } catch (e) {
@@ -160,27 +268,38 @@ async function runGoVet(workDir: string, targetFile?: string): Promise<LspResult
   }
 }
 
-async function runPython(workDir: string, targetFile?: string): Promise<LspResult> {
+async function runPython(r: Runner, workDir: string, targetFile?: string): Promise<LspResult> {
   const target = targetFile ? `"${targetFile}"` : '.'
 
   // Try ruff first (fast, modern linter)
-  try {
-    const { stdout } = await execAsync(
-      `ruff check --output-format json ${target} 2>/dev/null || true`,
-      { cwd: workDir, timeout: 15000 },
-    )
-    const diags = parseRuff(stdout)
-    if (diags.length > 0 || stdout.trim().startsWith('[')) {
-      return { diagnostics: diags, tool: 'ruff' }
-    }
-  } catch {}
+  const ruff = r.bin('ruff')
+  if (ruff) {
+    try {
+      const { stdout } = await execAsync(
+        `${ruff} check --output-format json ${target} 2>/dev/null || true`,
+        opts(r, workDir, 15000),
+      )
+      const diags = parseRuff(stdout)
+      if (diags.length > 0 || stdout.trim().startsWith('[')) {
+        return { diagnostics: diags, tool: 'ruff' }
+      }
+    } catch {}
+  }
 
-  // Fallback to pyflakes
+  // Fallback to pyflakes. `-m` imports from the current folder first; untrusted,
+  // -I keeps the project's files (a pyflakes.py of its own) out.
+  let py: string | null
+  if (r.trusted) {
+    py = await execAsync('python3 --version 2>&1').then(() => 'python3').catch(() => 'python')
+  } else {
+    const found = r.bin('python3') ?? r.bin('python')
+    py = found ? `${found} -I` : null
+  }
+  if (!py) return skip('pyflakes', 'Python is not installed outside this project')
   try {
-    const py = await execAsync('python3 --version 2>&1').then(() => 'python3').catch(() => 'python')
     const { stdout, stderr } = await execAsync(
       `${py} -m pyflakes ${target} 2>&1 || true`,
-      { cwd: workDir, timeout: 15000 },
+      opts(r, workDir, 15000),
     )
     return { diagnostics: parsePyflakes(stdout + stderr), tool: 'pyflakes' }
   } catch (e) {
@@ -214,13 +333,15 @@ async function runRubocop(workDir: string, targetFile?: string): Promise<LspResu
   }
 }
 
-async function runPhpLint(workDir: string, targetFile?: string): Promise<LspResult> {
+async function runPhpLint(r: Runner, workDir: string, targetFile?: string): Promise<LspResult> {
+  const php = r.bin('php')
+  if (!php) return skip('php -l', 'PHP is not installed outside this project')
   const diagnostics: Diagnostic[] = []
   try {
     if (targetFile) {
       const { stdout, stderr } = await execAsync(
-        `php -l "${targetFile}" 2>&1 || true`,
-        { cwd: workDir, timeout: 10000 },
+        `${php} -l "${targetFile}" 2>&1 || true`,
+        opts(r, workDir, 10000),
       )
       diagnostics.push(...parsePhpLint(stdout + stderr, targetFile))
     } else {
@@ -229,13 +350,14 @@ async function runPhpLint(workDir: string, targetFile?: string): Promise<LspResu
       let phpFiles: string[] = []
       try {
         const entries = await readdir(workDir)
-        phpFiles = entries.filter(e => e.endsWith('.php')).slice(0, 20)
+        // A file name is not ours to trust either: one a shell would run is skipped.
+        phpFiles = entries.filter(e => e.endsWith('.php') && quotable(join(workDir, e))).slice(0, 20)
       } catch {}
 
       for (const file of phpFiles) {
         const { stdout, stderr } = await execAsync(
-          `php -l "${join(workDir, file)}" 2>&1 || true`,
-          { cwd: workDir, timeout: 5000 },
+          `${php} -l "${join(workDir, file)}" 2>&1 || true`,
+          opts(r, workDir, 5000),
         )
         diagnostics.push(...parsePhpLint(stdout + stderr, file))
       }

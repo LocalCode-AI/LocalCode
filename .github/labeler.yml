@@ -34,9 +34,6 @@
 "area:shared":
   - 'src/shared/**'
 
-"area:extension":
-  - 'vscode-extension/**'
-
 "area:examples":
   - 'examples/**'
 

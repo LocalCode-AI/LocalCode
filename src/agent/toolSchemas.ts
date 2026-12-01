@@ -71,6 +71,22 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       format: { type: 'string', enum: ['text', 'html', 'json', 'xml', 'csv'], description: 'Default "text"' },
     }, ['url']),
   },
+  {
+    name: 'use_skill',
+    description: 'Load the instructions of a skill from the Skills list by name, then follow them.',
+    parameters: obj({ name: str('Skill name') }, ['name']),
+  },
+  // Only offered while the agent hub is on.
+  {
+    name: 'agents_list',
+    description: 'List the other agents on this computer: id, name, kind, state and folder. Your own entry is marked (you).',
+    parameters: obj({}),
+  },
+  {
+    name: 'agent_read',
+    description: "Read another agent's last answer.",
+    parameters: obj({ id: str('Agent id from agents_list') }, ['id']),
+  },
 
   // ── write / act ──
   {
@@ -140,6 +156,23 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       headers: { type: 'object', description: 'Request headers' },
       body: { description: 'Request body (object or string)' },
     }, ['method', 'url']),
+  },
+  {
+    name: 'agent_send',
+    description: 'Send a message to another agent. The user is asked first, unless they already allowed it. The reply is not part of this call unless wait is true. Do not wait on an agent that may be waiting on you.',
+    parameters: obj({
+      id: str('Agent id from agents_list'),
+      text: str('The message'),
+      wait: bool('Wait up to 120 s for the answer and return it'),
+    }, ['id', 'text']),
+  },
+  {
+    name: 'agent_start',
+    description: 'Start another coding agent on this computer and put it on the agent hub. The user is asked first, every time. Returns its id for agent_send. It runs until LocalCode exits.',
+    parameters: obj({
+      agent: { type: 'string', enum: ['claude', 'codex', 'gemini', 'opencode'], description: 'Which agent' },
+      cwd: str('Folder to start it in (default: the project)'),
+    }, ['agent']),
   },
   {
     name: 'run_tests',

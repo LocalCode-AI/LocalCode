@@ -37,6 +37,7 @@ export const prefs = (cfg: AppConfig) => ({
   discord: cfg.discord?.enabled === true,
   updateCheck: cfg.updates?.check !== false,
   lspAutoInstall: cfg.lsp?.autoInstall !== false,
+  hub: cfg.hub?.enabled !== false,
 })
 
 const onOff = (v: boolean) => (v ? 'on' : 'off')
@@ -132,6 +133,16 @@ export const SETTINGS: SettingDef[] = [
     on: (c) => prefs(c).lspAutoInstall,
     show: (c) => onOff(prefs(c).lspAutoInstall),
     set: (cm, v) => cm.set({ lsp: { ...cm.get().lsp, autoInstall: Boolean(v) } }),
+  },
+  {
+    id: 'hub',
+    group: 'Agent',
+    label: 'Talk to other agents',
+    hint: 'Other LocalCode sessions and agents on this computer can message your chats',
+    kind: 'toggle',
+    on: (c) => prefs(c).hub,
+    show: (c) => onOff(prefs(c).hub),
+    set: (cm, v) => cm.set({ hub: { ...cm.get().hub, enabled: Boolean(v) } }),
   },
   {
     id: 'dangerous',

@@ -1,8 +1,27 @@
+# Dependencies and build output
 node_modules/
 dist/
 *.js.map
+*.tsbuildinfo
+coverage/
+
+# Local settings and secrets
 .env
-.env.local
-./claude
+.env.*
 .claude/
+.localcode/
+
+# Not part of this repo
 vscode-extension/
+
+# Editors and OS files
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs
+*.log
+npm-debug.log*

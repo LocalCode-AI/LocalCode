@@ -1,23 +1,42 @@
 import * as fs from 'fs'
 import * as path from 'path'
-import * as os from 'os'
 import { createHash } from 'crypto'
 import { AppConfig, LLMConfig, AgentMessage } from '../shared/types'
 import { DEFAULT_CONFIG } from '../shared/constants'
+import { localcodeHome } from '../shared/home'
 
-const CONFIG_DIR    = path.join(os.homedir(), '.localcode')
+const CONFIG_DIR    = localcodeHome()
 const CONFIG_FILE   = path.join(CONFIG_DIR, 'config.json')
 const HISTORY_FILE  = path.join(CONFIG_DIR, 'history.json')
 const SESSIONS_DIR  = path.join(CONFIG_DIR, 'sessions')
 /** Automatic per-project saves; hidden from /session list. */
 const AUTOSAVE_PREFIX = 'autosave-'
 
+/** How often get() looks at the file for changes from another process. */
+const RELOAD_EVERY_MS = 500
+
+/** Identifies one version of the file; a rename gives a new inode too. */
+function fileStamp(): string {
+  try {
+    const st = fs.statSync(CONFIG_FILE)
+    return `${st.mtimeMs}:${st.size}:${st.ino}`
+  } catch { return '' }
+}
+
+/**
+ * The TUI, the desktop agent and hub sessions share config.json, each with a
+ * copy in memory. Every change re-reads the file first when another process
+ * wrote it, so it only changes its own field and keeps theirs.
+ */
 export class ConfigManager {
   private static instance: ConfigManager
   private config: AppConfig
+  /** The file as last read or written; '' when there was none. */
+  private stamp = ''
+  private lastCheck = 0
 
   private constructor() {
-    this.config = this.load()
+    this.config = this.load() ?? { ...DEFAULT_CONFIG }
   }
 
   static getInstance(): ConfigManager {
@@ -27,39 +46,73 @@ export class ConfigManager {
     return ConfigManager.instance
   }
 
-  private load(): AppConfig {
+  /** The file's config, or null when it is missing or broken (then nothing is replaced). */
+  private load(): AppConfig | null {
     try {
       if (!fs.existsSync(CONFIG_DIR)) {
         fs.mkdirSync(CONFIG_DIR, { recursive: true })
       }
+      const stamp = fileStamp()
       if (fs.existsSync(CONFIG_FILE)) {
         const raw = fs.readFileSync(CONFIG_FILE, 'utf-8')
-        return { ...DEFAULT_CONFIG, ...JSON.parse(raw) }
+        const parsed = { ...DEFAULT_CONFIG, ...JSON.parse(raw) }
+        this.stamp = stamp
+        return parsed
       }
     } catch {}
-    return { ...DEFAULT_CONFIG }
+    return null
   }
 
-  get(): AppConfig {
+  /** Re-reads the file when another process changed it since the last read or write. */
+  private sync(): void {
+    if (fileStamp() === this.stamp) return
+    const fresh = this.load()
+    if (fresh) this.config = fresh
+  }
+
+  /** The config as of at most RELOAD_EVERY_MS ago. */
+  private current(): AppConfig {
+    const now = Date.now()
+    if (now - this.lastCheck >= RELOAD_EVERY_MS) {
+      this.lastCheck = now
+      this.sync()
+    }
     return this.config
   }
 
+  get(): AppConfig {
+    return this.current()
+  }
+
   set(updates: Partial<AppConfig>): void {
+    this.sync()
     this.config = { ...this.config, ...updates }
     this.save()
   }
 
   setLLM(updates: Partial<LLMConfig>): void {
+    this.sync()
     this.config.llm = { ...this.config.llm, ...updates }
     this.save()
   }
 
+  /** Written to a temp file and renamed over, so a reader never sees half a file. */
   private save(): void {
     try {
       if (!fs.existsSync(CONFIG_DIR)) {
         fs.mkdirSync(CONFIG_DIR, { recursive: true })
       }
-      fs.writeFileSync(CONFIG_FILE, JSON.stringify(this.config, null, 2), 'utf-8')
+      const text = JSON.stringify(this.config, null, 2)
+      const tmp = `${CONFIG_FILE}.${process.pid}.tmp`
+      try {
+        fs.writeFileSync(tmp, text, 'utf-8')
+        fs.renameSync(tmp, CONFIG_FILE)
+      } catch {
+        // Windows refuses the rename while another process has the file open.
+        try { fs.unlinkSync(tmp) } catch {}
+        fs.writeFileSync(CONFIG_FILE, text, 'utf-8')
+      }
+      this.stamp = fileStamp()
     } catch {}
   }
 
@@ -139,13 +192,14 @@ export class ConfigManager {
   /** Returns true when targetPath is inside (or equal to) a trusted path. */
   isTrusted(targetPath: string): boolean {
     const norm = path.resolve(targetPath).replace(/\\/g, '/')
-    return (this.config.trustedPaths ?? []).some(t => {
+    return (this.current().trustedPaths ?? []).some(t => {
       const tp = path.resolve(t).replace(/\\/g, '/')
       return norm === tp || norm.startsWith(tp + '/')
     })
   }
 
   trustPath(p: string): void {
+    this.sync()
     const norm = path.resolve(p)
     const list = this.config.trustedPaths ?? []
     if (!list.includes(norm)) {
@@ -155,26 +209,28 @@ export class ConfigManager {
   }
 
   untrustPath(p: string): void {
+    this.sync()
     const norm = path.resolve(p)
     this.config.trustedPaths = (this.config.trustedPaths ?? []).filter(t => path.resolve(t) !== norm)
     this.save()
   }
 
   listTrusted(): string[] {
-    return this.config.trustedPaths ?? []
+    return this.current().trustedPaths ?? []
   }
 
   // ── Plugin enable/disable ────────────────────────────────────────────────────
 
   isPluginDisabled(name: string): boolean {
-    return (this.config.disabledPlugins ?? []).includes(name)
+    return (this.current().disabledPlugins ?? []).includes(name)
   }
 
   listDisabledPlugins(): string[] {
-    return this.config.disabledPlugins ?? []
+    return this.current().disabledPlugins ?? []
   }
 
   disablePlugin(name: string): void {
+    this.sync()
     const list = this.config.disabledPlugins ?? []
     if (!list.includes(name)) {
       this.config.disabledPlugins = [...list, name]
@@ -183,7 +239,25 @@ export class ConfigManager {
   }
 
   enablePlugin(name: string): void {
+    this.sync()
     this.config.disabledPlugins = (this.config.disabledPlugins ?? []).filter(n => n !== name)
+    this.save()
+  }
+
+  // ── Skill enable/disable ─────────────────────────────────────────────────────
+
+  disabledSkills(): string[] {
+    return this.current().skills?.disabled ?? []
+  }
+
+  isSkillEnabled(name: string): boolean {
+    return !this.disabledSkills().includes(name)
+  }
+
+  setSkillEnabled(name: string, on: boolean): void {
+    this.sync()
+    const rest = this.disabledSkills().filter(n => n !== name)
+    this.config.skills = { ...this.config.skills, disabled: on ? rest : [...rest, name] }
     this.save()
   }
 

@@ -15,7 +15,11 @@ import { checkpoints } from './checkpoints'
 import { ConfigManager } from '../config/ConfigManager'
 import { CommandGuard } from '../security/CommandGuard'
 import { MAX_AGENT_ITERATIONS } from '../shared/constants'
-import { CONVERSATIONAL_SYSTEM_PROMPT, systemPrompt } from '../shared/prompts'
+import { CHAT_CONVERSATIONAL_PROMPT, CONVERSATIONAL_SYSTEM_PROMPT, chatSystemPrompt, systemPrompt } from '../shared/prompts'
+import { activateSkill, catalogBudget, enabledSkills, skillCatalog } from '../skills/skills'
+import { HUB_TOOLS, agentName, approveSend, checkStart, sendApproved } from '../hub/tools'
+import { prefs } from '../shared/settings'
+import { UNTRUSTED_LSP } from '../lsp/LspManager'
 import { globalRegistry } from '../plugins/registry.js'
 
 export type AgentMode = 'build' | 'plan' | 'debug'
@@ -29,33 +33,78 @@ const MAX_UNREADABLE = 2
 const REPEAT_WARN = 3
 const REPEAT_STOP = 5
 
+// run_tests is not here: a test script is the project's own code, so it asks
+// like run_shell unless the folder is trusted.
 const READ_ONLY_TOOLS = new Set([
   'read_file', 'list_files', 'find_files', 'search_files',
   'git_status', 'git_diff', 'git_log', 'lsp_check',
   'lsp_hover', 'lsp_definition',
-  'run_tests', 'web_search', 'web_fetch',
+  'web_search', 'web_fetch', 'use_skill',
+  'agents_list', 'agent_read',
 ])
 
+/** Tools that start a language server (LspManager). */
+const LSP_SERVER_TOOLS = new Set(['lsp_hover', 'lsp_definition'])
+
+/** Tools whose trust is the working directory's, never a path the model names. */
+const WORKDIR_TOOLS = new Set(['run_shell', 'run_tests', 'agent_send'])
+
 // Plan mode investigates the codebase before planning, but must not change it.
-// Subset of READ_ONLY_TOOLS (no run_tests) so plan mode never triggers a
-// confirmation dialog. Keep in sync with TOOLS_READONLY in shared/prompts.ts.
+// The same as READ_ONLY_TOOLS, so plan mode never triggers a confirmation
+// dialog. Keep in sync with TOOLS_READONLY in shared/prompts.ts.
 export const PLAN_ALLOWED_TOOLS = new Set([
   'read_file', 'list_files', 'find_files', 'search_files',
   'git_status', 'git_diff', 'git_log',
   'lsp_check', 'lsp_hover', 'lsp_definition',
-  'web_search', 'web_fetch',
+  'web_search', 'web_fetch', 'use_skill',
+  'agents_list', 'agent_read',
 ])
 
+/**
+ * Which tools a run may use. 'all': a code chat, in its project folder. 'web':
+ * a chat without a project, which must never touch the user's disk: only the
+ * tools in CHAT_TOOLS, and the user's skills, never a folder's.
+ */
+export type ToolPolicy = 'all' | 'web'
+
+export interface RunOptions {
+  /**
+   * The prompt came from another agent through the hub. Its turn never borrows
+   * the human's trust: every tool that is not read-only asks, the card offers
+   * allow once or deny only, and an earlier "send to this agent" approval does
+   * not count.
+   */
+  delivered?: boolean
+}
+
+/** All a chat may call; the hub's two only while the hub is on. */
+export const CHAT_TOOLS = new Set(['web_search', 'web_fetch', 'use_skill', 'agents_list', 'agent_read'])
+
+/** What a chat's model, and the user, get back for any other tool. */
+export const CHAT_REFUSAL = 'Not available in a chat. Open a project in Code to work with files.'
+
 export class AgentRuntime extends EventEmitter {
+  private readonly toolPolicy: ToolPolicy
   private aborted = false
+  /** Whose file changes this run records (a chat id), for undo. */
+  private owner: string | undefined
   private confirmResolve: ((result: ConfirmResult) => void) | null = null
   private injectionQueue: string[] = []
+  /** Aborted with the task: kills the commands its tools started. */
+  private toolCtl = new AbortController()
+
+  constructor(opts: { toolPolicy?: ToolPolicy } = {}) {
+    super()
+    this.toolPolicy = opts.toolPolicy ?? 'all'
+  }
 
   abort(): void {
     this.aborted = true
     // Cancel the running request so the server stops generating — it would
     // otherwise keep the model busy and make the next request wait.
     this.requestCtl?.abort()
+    // A running command would otherwise go on changing files after the stop.
+    this.toolCtl.abort()
     this.confirmResolve?.({ ok: false, trust: false })
     this.confirmResolve = null
   }
@@ -70,13 +119,17 @@ export class AgentRuntime extends EventEmitter {
     this.injectionQueue.push(message)
   }
 
-  async run(instruction: string, cwd?: string, attachments: Attachment[] = [], mode: AgentMode = 'build', history: Message[] = []): Promise<void> {
+  async run(instruction: string, cwd?: string, attachments: Attachment[] = [], mode: AgentMode = 'build', history: Message[] = [], owner?: string, opts: RunOptions = {}): Promise<void> {
+    const delivered = opts.delivered === true
     this.aborted = false
+    this.owner = owner
+    this.toolCtl = new AbortController()
     const config = ConfigManager.getInstance().get()
     // Plan / debug mode may run on a model of their own.
     const llm = LLMRouter.forMode(config.llm, mode)
     const workDir = cwd || config.workspaceDir || os.homedir()
-    checkpoints.beginTask()
+    const chat = this.toolPolicy === 'web'
+    checkpoints.beginTask(owner)
     this.genTokens = 0
     this.genMs = 0
 
@@ -107,9 +160,11 @@ export class AgentRuntime extends EventEmitter {
       } catch {}
     }
 
+    // A chat has no working directory: its scratch folder is nobody's business.
+    const where = chat ? '' : `\n\nWorking directory: ${workDir}`
     const userContent = fileContext
-      ? `${fileContext}\n\nTask: ${cleanedInstruction}\n\nWorking directory: ${workDir}`
-      : `Task: ${cleanedInstruction}\n\nWorking directory: ${workDir}`
+      ? `${fileContext}\n\nTask: ${cleanedInstruction}${where}`
+      : `Task: ${cleanedInstruction}${where}`
 
     // Short conversational inputs — skip the tool loop entirely
     // Only a fresh conversation takes the shortcut: mid-conversation, "ok" or
@@ -118,7 +173,7 @@ export class AgentRuntime extends EventEmitter {
       this.emit('thinking')
       let fullResponse = ''
       const msgs: Message[] = [
-        { role: 'system', content: CONVERSATIONAL_SYSTEM_PROMPT },
+        { role: 'system', content: chat ? CHAT_CONVERSATIONAL_PROMPT : CONVERSATIONAL_SYSTEM_PROMPT },
         { role: 'user', content: instruction },
       ]
       try {
@@ -127,19 +182,19 @@ export class AgentRuntime extends EventEmitter {
         })
         fullResponse = result.response || fullResponse
       } catch (err) {
-        if (!this.aborted) this.emit('error', friendlyLLMError(err, llm))
+        if (!this.aborted) this.emit('error', friendlyLLMError(err, llm), classifyLLMError(err))
         this.emitDone({ response: '', aborted: this.aborted })
         return
       }
-      this.emitDone({ response: fullResponse || 'DONE: Hey! I\'m LocalCode. Give me a coding task and I\'ll get to work.' })
+      this.emitDone({ response: fullResponse || (chat ? 'Hi! I\'m LocalCode. Ask me anything.' : 'DONE: Hey! I\'m LocalCode. Give me a coding task and I\'ll get to work.') })
       return
     }
 
     // Plan mode runs the same loop, but may only observe — see PLAN_ALLOWED_TOOLS.
     const planMode = mode === 'plan'
 
-    // Plugin tools can write, so they are not offered while planning.
-    const registryTools = planMode ? [] : globalRegistry.listTools()
+    // Plugin tools can write, so they are not offered while planning or in a chat.
+    const registryTools = planMode || chat ? [] : globalRegistry.listTools()
     const pluginSection = registryTools.length > 0
       ? '\n\n### Plugin Tools\n' + registryTools
           .map(t => `- **${t.name}**: ${t.description}\n  {"tool": "${t.name}", "arguments": {}}`)
@@ -150,12 +205,20 @@ export class AgentRuntime extends EventEmitter {
     // supports it — no JSON to get wrong in the answer text. Otherwise they
     // are described in the prompt and parsed from the reply (text mode).
     let native = await wantsNativeTools(llm)
-    const instructions = loadInstructions(workDir)
+    // A chat has no project: no LOCALCODE.md, and the user's skills only.
+    const instructions = chat ? { text: '', sources: [] } : loadInstructions(workDir)
     if (instructions.sources.length) this.emit('instructions', { sources: instructions.sources })
-    const promptFor = (nativeTools: boolean) =>
-      systemPrompt(mode, { native: nativeTools, instructions: instructions.text }) + (nativeTools ? '' : pluginSection)
+    // Sized to the model's window once the app or the ACP server has learned it.
+    const skills = skillCatalog(enabledSkills(chat ? null : workDir), catalogBudget(LLMRouter.knownContextLength(llm)))
+    const hubOn = prefs(config).hub
+    const promptFor = (nativeTools: boolean) => chat
+      ? chatSystemPrompt({ native: nativeTools, skills, hub: hubOn })
+      : systemPrompt(mode, { native: nativeTools, instructions: instructions.text, skills, hub: hubOn }) + (nativeTools ? '' : pluginSection)
+    /** A chat's tools; the same test refuses any other call the model makes up. */
+    const chatAllows = (name: string) => CHAT_TOOLS.has(name) && (hubOn || !HUB_TOOLS.has(name))
     const nativeTools: ToolSchema[] = toolsFor(
-      (name) => !planMode || PLAN_ALLOWED_TOOLS.has(name),
+      (name) => (name !== 'use_skill' || !!skills) && (hubOn || !HUB_TOOLS.has(name)) && (!planMode || PLAN_ALLOWED_TOOLS.has(name))
+        && (!chat || chatAllows(name)),
       registryTools,
     )
     this.emit('tool_mode', { native })
@@ -222,7 +285,7 @@ export class AgentRuntime extends EventEmitter {
             native = false
             messages[0] = { role: 'system', content: promptFor(false) }
             this.emit('tool_mode', { native: false })
-            this.emit('notice', 'This model does not support native tool calling — using text mode.')
+            this.emit('notice', 'This model does not support native tool calling. Using text mode.')
             attempt--
             continue
           }
@@ -242,7 +305,7 @@ export class AgentRuntime extends EventEmitter {
           return
         }
         const msg = friendlyLLMError(lastErr, llm)
-        this.emit('error', msg)
+        this.emit('error', msg, classifyLLMError(lastErr))
         this.emitDone({ response: '' })
         return
       }
@@ -276,8 +339,8 @@ export class AgentRuntime extends EventEmitter {
         if (unreadable < MAX_UNREADABLE) {
           unreadable++
           this.emit('notice', truncated
-            ? 'The answer hit the max-tokens limit — asking the model to write it in smaller parts.'
-            : 'The tool call came back with invalid arguments — asking the model to send it again.')
+            ? 'The answer hit the max-tokens limit. Asking the model to write it in smaller parts.'
+            : 'The tool call came back with invalid arguments. Asking the model to send it again.')
           reply(truncated
             ? 'The call was cut off at the output token limit, so its arguments are incomplete and nothing was executed. Call it again with less content: for a long file, write_file the first part, then append_file the rest in further calls.'
             : 'The arguments of this call are not valid JSON, so nothing was executed. Call the tool again with valid arguments.')
@@ -297,8 +360,8 @@ export class AgentRuntime extends EventEmitter {
         if ((truncated || looksLikeToolCall(fullResponse)) && unreadable < MAX_UNREADABLE) {
           unreadable++
           this.emit('notice', truncated
-            ? 'The answer hit the max-tokens limit — asking the model to write it in smaller parts.'
-            : 'The tool call came back as invalid JSON — asking the model to send it again.')
+            ? 'The answer hit the max-tokens limit. Asking the model to write it in smaller parts.'
+            : 'The tool call came back as invalid JSON. Asking the model to send it again.')
           messages.push({
             role: 'user',
             content: truncated
@@ -347,6 +410,41 @@ export class AgentRuntime extends EventEmitter {
         this.emit('tool_result', { toolCall, result })
         reply(`Tool "${toolCall.tool}" was rejected: plan mode is read-only and cannot modify anything. Do not call it again. Keep investigating with the read-only tools, or write the final plan now and describe this change as one of its steps.`)
         continue
+      }
+
+      // A chat never reaches the disk: a call it was not offered is refused here,
+      // whatever the model sent, and the model is told to answer without it.
+      if (chat && !chatAllows(toolCall.tool)) {
+        const result: ToolResult = { success: false, output: '', error: CHAT_REFUSAL }
+        this.emit('tool_call', { toolCall })
+        this.emit('tool_result', { toolCall, result })
+        reply(`Tool "${toolCall.tool}" was rejected. ${CHAT_REFUSAL} Do not call it again: answer the user without it, and tell them to open the project in Code if they need file or shell work.`)
+        continue
+      }
+
+      // Another agent's turn starts no language server in a folder you have not
+      // trusted, not even one that uses no project code.
+      if (delivered && LSP_SERVER_TOOLS.has(toolCall.tool) && !ConfigManager.getInstance().isTrusted(workDir)) {
+        const result: ToolResult = { success: false, output: '', error: `Not run: another agent asked for it, ${UNTRUSTED_LSP}.` }
+        this.emit('tool_call', { toolCall })
+        this.emit('tool_result', { toolCall, result })
+        reply(resultText(toolCall, result, !!call))
+        continue
+      }
+
+      // An agent_start for an unknown agent or folder fails before the human is
+      // asked: the card only ever names a real agent and folder.
+      let startReason = ''
+      if (toolCall.tool === 'agent_start') {
+        const checked = checkStart(workDir, toolCall.arguments)
+        if ('error' in checked) {
+          const result: ToolResult = { success: false, output: '', error: checked.error }
+          this.emit('tool_call', { toolCall })
+          this.emit('tool_result', { toolCall, result })
+          reply(resultText(toolCall, result, !!call))
+          continue
+        }
+        startReason = checked.reason
       }
 
       // Read-only tools: skip confirmation entirely — they have no side effects
@@ -411,16 +509,22 @@ export class AgentRuntime extends EventEmitter {
           } catch {}  // file doesn't exist yet → no preview needed
         }
 
+        // Starting another agent asks every time: no trusted folder, no "always".
+        // So does every step of a turn another agent asked for: a message is never the human's approval.
+        const askEveryTime = toolCall.tool === 'agent_start' || delivered
         // Skip confirmation for trusted paths (dangerous ops always require confirm)
-        if (!dangerous) {
+        if (!dangerous && !askEveryTime) {
           // For shell commands there is no file path — check workDir itself
-          const targetPath = toolCall.tool === 'run_shell'
+          // Never a model-supplied path for these: only the folder the chat works in.
+          const targetPath = WORKDIR_TOOLS.has(toolCall.tool)
             ? workDir
             : resolve(workDir, String(toolCall.arguments.path || toolCall.arguments.from || ''))
-          if (ConfigManager.getInstance().isTrusted(targetPath)) {
+          // agent_send asks once per chat and target; a trusted folder counts as approval, too.
+          const sendOk = toolCall.tool === 'agent_send' && sendApproved(this.owner, String(toolCall.arguments.id || ''))
+          if (sendOk || ConfigManager.getInstance().isTrusted(targetPath)) {
             // auto-approved — skip dialog
             this.emit('tool_call', { toolCall })
-            const result = await executeTool(toolCall, workDir, this.outputFor(toolCall))
+            const result = await this.exec(toolCall, workDir)
             this.emit('tool_result', { toolCall, result })
             reply(resultText(toolCall, result, !!call))
             if (fullResponse.includes('DONE:')) {
@@ -431,23 +535,31 @@ export class AgentRuntime extends EventEmitter {
           }
         }
 
-        const confirmReason = dangerous ? dangerReason : toolCallReason(toolCall)
-        this.emit('confirm_required', { toolCall, reason: confirmReason, diffPreview, dangerous })
+        const confirmReason = dangerous
+          ? dangerReason
+          : toolCall.tool === 'agent_send'
+            ? `Send a message to ${await agentName(String(toolCall.arguments.id || ''))}`
+            : toolCall.tool === 'agent_start'
+              ? startReason
+              : toolCallReason(toolCall)
+        this.emit('confirm_required', { toolCall, reason: confirmReason, diffPreview, dangerous, ...(askEveryTime ? { once: true } : {}) })
         const { confirmed, timedOut, trustFolder } = await this.waitForConfirmation()
         // If user chose "trust folder", trust the whole working directory
         // so all subsequent operations (file writes AND shell commands) are auto-approved
-        if (confirmed && trustFolder) {
+        if (confirmed && trustFolder && !askEveryTime) {
           ConfigManager.getInstance().trustPath(workDir)
         }
+        // Allowed once in a delivered turn: the next send asks again.
+        if (confirmed && toolCall.tool === 'agent_send' && !delivered) approveSend(this.owner, String(toolCall.arguments.id || ''))
         if (!confirmed) {
           const result: ToolResult = { success: false, output: '', error: timedOut ? 'Confirmation timed out' : 'Denied by user' }
           this.emit('tool_result', { toolCall, result })
           this.emitDone({
             response: timedOut
-              ? 'No response in 30 seconds — task stopped.'
+              ? 'No response in 30 seconds. Task stopped.'
               : dangerous
-                ? 'Task stopped — dangerous command denied.'
-                : 'Task stopped — action denied by user.',
+                ? 'Task stopped: dangerous command denied.'
+                : 'Task stopped: action denied by user.',
             aborted: true,
           })
           return
@@ -456,7 +568,7 @@ export class AgentRuntime extends EventEmitter {
 
       this.emit('tool_call', { toolCall })
       const toolStart = Date.now()
-      const result = await executeTool(toolCall, workDir, this.outputFor(toolCall))
+      const result = await this.exec(toolCall, workDir)
       if (debugMode) {
         this.emit('debug_info', { tool: toolCall.tool, elapsed: Date.now() - toolStart, success: result.success })
       }
@@ -524,6 +636,15 @@ export class AgentRuntime extends EventEmitter {
     // not counted (the sidebar shows the context in use).
     const tokenCount = this.genTokens || undefined
     this.emit('done', { ...payload, tokenCount, tokensPerSec })
+  }
+
+  private async exec(toolCall: ToolCall, workDir: string): Promise<ToolResult> {
+    // A chat loads the user's skills only, never those of the folder it runs in.
+    if (this.toolPolicy === 'web' && toolCall.tool === 'use_skill') {
+      const r = activateSkill(String(toolCall.arguments.name || ''), null)
+      return r.ok ? { success: true, output: r.text } : { success: false, output: '', error: r.error }
+    }
+    return executeTool(toolCall, workDir, this.outputFor(toolCall), this.owner, this.toolCtl.signal)
   }
 
   /** Live output of a running tool, for the UI. */
@@ -616,6 +737,14 @@ function extractDoneSummary(text: string): string {
   const afterDone = s.match(/DONE:\s*(?:<([^>]*)>|([\s\S]*))/)
   if (afterDone) s = (afterDone[1] || afterDone[2] || '').trim()
   return s.trim()
+}
+
+export function classifyLLMError(err: unknown): 'provider_unreachable' | 'model_not_found' | 'stream_stalled' | undefined {
+  if ((err as Error)?.name === 'StreamStalledError') return 'stream_stalled'
+  const low = String(err).toLowerCase()
+  if (low.includes('fetch failed') || low.includes('econnrefused') || low.includes('econnreset') || low.includes('network')) return 'provider_unreachable'
+  if ((low.includes('model') && (low.includes('not found') || low.includes('does not exist'))) || low.includes('404')) return 'model_not_found'
+  return undefined
 }
 
 function friendlyLLMError(err: unknown, cfg: { provider: string; baseURL?: string; model: string }): string {

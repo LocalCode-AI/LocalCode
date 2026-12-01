@@ -37,7 +37,7 @@ export async function readFileTool(
   }
 }
 
-export async function writeFileTool(filePath: string, content: string, cwd: string): Promise<ToolResult> {
+export async function writeFileTool(filePath: string, content: string, cwd: string, owner?: string): Promise<ToolResult> {
   if (!filePath) return { success: false, output: '', error: 'write_file: path is required' }
   const resolved = resolve(cwd, filePath)
   try {
@@ -50,7 +50,7 @@ export async function writeFileTool(filePath: string, content: string, cwd: stri
       try { oldContent = await readFile(resolved, 'utf-8') } catch {}
     }
 
-    await checkpoints.record(resolved)
+    await checkpoints.record(resolved, owner)
     await writeFile(resolved, content, 'utf-8')
 
     // Build diff metadata so the UI can render a DiffView
@@ -116,13 +116,13 @@ function buildWriteDiff(
   }
 }
 
-export async function appendFileTool(filePath: string, content: string, cwd: string): Promise<ToolResult> {
+export async function appendFileTool(filePath: string, content: string, cwd: string, owner?: string): Promise<ToolResult> {
   if (!filePath) return { success: false, output: '', error: 'append_file: path is required' }
   const resolved = resolve(cwd, filePath)
   try {
     const dir = dirname(resolved)
     if (!existsSync(dir)) await mkdir(dir, { recursive: true })
-    await checkpoints.record(resolved)
+    await checkpoints.record(resolved, owner)
     await appendFile(resolved, content, 'utf-8')
     return { success: true, output: `Appended ${content.length} chars to ${resolved}` }
   } catch (err) {
@@ -130,7 +130,7 @@ export async function appendFileTool(filePath: string, content: string, cwd: str
   }
 }
 
-export async function editFileTool(filePath: string, oldStr: string, newStr: string, cwd: string): Promise<ToolResult> {
+export async function editFileTool(filePath: string, oldStr: string, newStr: string, cwd: string, owner?: string): Promise<ToolResult> {
   if (!filePath) return { success: false, output: '', error: 'edit_file: path is required' }
   if (!oldStr)   return { success: false, output: '', error: 'edit_file: "old" string is required' }
   const resolved = resolve(cwd, filePath)
@@ -155,7 +155,7 @@ export async function editFileTool(filePath: string, oldStr: string, newStr: str
   const contextAfter = allLines.slice(plan.startLine - 1 + plan.oldLines.length, plan.startLine - 1 + plan.oldLines.length + CONTEXT)
 
   try {
-    await checkpoints.record(resolved)
+    await checkpoints.record(resolved, owner)
     await writeFile(resolved, plan.content, 'utf-8')
   } catch (err) {
     return { success: false, output: '', error: friendlyFsError('write', filePath, err) }
@@ -175,12 +175,12 @@ export async function editFileTool(filePath: string, oldStr: string, newStr: str
   }
 }
 
-export async function deleteFileTool(filePath: string, cwd: string, recursive: boolean): Promise<ToolResult> {
+export async function deleteFileTool(filePath: string, cwd: string, recursive: boolean, owner?: string): Promise<ToolResult> {
   if (!filePath) return { success: false, output: '', error: 'delete_file: path is required' }
   const resolved = resolve(cwd, filePath)
   if (!existsSync(resolved)) return { success: false, output: '', error: `delete_file: "${filePath}" does not exist` }
   try {
-    await checkpoints.record(resolved) // files only — a deleted folder can't be undone
+    await checkpoints.record(resolved, owner) // files only — a deleted folder can't be undone
     await rm(resolved, { recursive, force: true })
     return { success: true, output: `Deleted: ${resolved}` }
   } catch (err) {
@@ -188,7 +188,7 @@ export async function deleteFileTool(filePath: string, cwd: string, recursive: b
   }
 }
 
-export async function moveFileTool(from: string, to: string, cwd: string): Promise<ToolResult> {
+export async function moveFileTool(from: string, to: string, cwd: string, owner?: string): Promise<ToolResult> {
   if (!from || !to) return { success: false, output: '', error: 'move_file: both "from" and "to" are required' }
   const src = resolve(cwd, from)
   const dst = resolve(cwd, to)
@@ -196,8 +196,8 @@ export async function moveFileTool(from: string, to: string, cwd: string): Promi
   try {
     const dir = dirname(dst)
     if (!existsSync(dir)) await mkdir(dir, { recursive: true })
-    await checkpoints.record(src)
-    await checkpoints.record(dst)
+    await checkpoints.record(src, owner)
+    await checkpoints.record(dst, owner)
     await rename(src, dst)
     return { success: true, output: `Moved: ${src} → ${dst}` }
   } catch (err) {
@@ -205,7 +205,7 @@ export async function moveFileTool(from: string, to: string, cwd: string): Promi
   }
 }
 
-export async function copyFileTool(from: string, to: string, cwd: string): Promise<ToolResult> {
+export async function copyFileTool(from: string, to: string, cwd: string, owner?: string): Promise<ToolResult> {
   if (!from || !to) return { success: false, output: '', error: 'copy_file: both "from" and "to" are required' }
   const src = resolve(cwd, from)
   const dst = resolve(cwd, to)
@@ -213,7 +213,7 @@ export async function copyFileTool(from: string, to: string, cwd: string): Promi
   try {
     const dir = dirname(dst)
     if (!existsSync(dir)) await mkdir(dir, { recursive: true })
-    await checkpoints.record(dst)
+    await checkpoints.record(dst, owner)
     await fsCopyFile(src, dst)
     return { success: true, output: `Copied: ${src} → ${dst}` }
   } catch (err) {

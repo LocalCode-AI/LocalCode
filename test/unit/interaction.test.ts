@@ -105,6 +105,7 @@ describe('settings', () => {
       discord: false,
       updateCheck: true,
       lspAutoInstall: true,
+      hub: true,
     })
   })
 })

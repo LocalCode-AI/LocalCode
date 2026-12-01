@@ -13,4 +13,6 @@ export default defineConfig({
   minify: true,
   sourcemap: false,
   treeshake: true,
+  // Chunks, so the dynamic import()s in bin/localcode.tsx stay lazy: acp mode never loads the TUI.
+  splitting: true,
 })

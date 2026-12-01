@@ -5,6 +5,9 @@ import { LMStudioProvider } from './providers/LMStudioProvider'
 const ollama   = new OllamaProvider()
 const lmstudio = new LMStudioProvider()
 const toolSupport = new Map<string, Promise<boolean>>()
+/** The last context window each model reported, for callers that must not wait on the server. */
+const knownContext = new Map<string, number>()
+const modelKey = (c: LLMConfig) => `${c.provider}|${c.baseURL ?? ''}|${c.model}`
 
 export class LLMRouter {
   static async stream(
@@ -29,14 +32,24 @@ export class LLMRouter {
 
   /** The model's context window in tokens, or null if the server won't say. */
   static async contextLength(config: LLMConfig): Promise<number | null> {
+    let n: number | null
     switch (config.provider) {
       case 'ollama':
-        return ollama.contextLength(config.model, config.baseURL)
+        n = await ollama.contextLength(config.model, config.baseURL)
+        break
       case 'lmstudio':
-        return lmstudio.contextLength(config.model, config.baseURL)
+        n = await lmstudio.contextLength(config.model, config.baseURL)
+        break
       default:
         return null
     }
+    if (n) knownContext.set(modelKey(config), n)
+    return n
+  }
+
+  /** The window contextLength() last found for this model, without asking the server again. */
+  static knownContextLength(config: LLMConfig): number | null {
+    return knownContext.get(modelKey(config)) ?? null
   }
 
   /**

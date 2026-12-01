@@ -54,10 +54,10 @@ export async function loadAttachment(
   return { path: resolved, name, type: 'file', data }
 }
 
-export async function listCwdFiles(cwd: string, maxDepth = 2): Promise<string[]> {
+export async function listCwdFiles(cwd: string, maxDepth = 2, limit = 300): Promise<string[]> {
   const results: string[] = []
   async function walk(dir: string, rel: string, depth: number) {
-    if (depth > maxDepth || results.length > 300) return
+    if (depth > maxDepth || results.length > limit) return
     let entries
     try {
       entries = await readdir(dir, { withFileTypes: true })

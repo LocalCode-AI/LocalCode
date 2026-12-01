@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from "react";
+import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { sep, basename } from "path";
 import { exec } from "child_process";
 import { Box, Text, useApp, useInput, useStdout, measureElement, DOMElement } from "ink";
@@ -23,13 +23,14 @@ import { ConfigManager } from "./config/ConfigManager";
 import { LLMRouter } from "./llm/LLMRouter";
 import { AgentMessage, ToolCall, Attachment } from "./shared/types";
 import { BUILTIN_COMMANDS } from "./shared/constants";
+import { enabledSkills, reservedCommands } from "./skills/skills";
 import { checkForUpdate, UpdateInfo } from "./shared/updateChecker";
 import { getAppVersion } from "./shared/version";
 import { parseThinking, getSuggestion, getItemWindow, truncEnd, formatTokens, answerText } from "./shared/utils";
 import { editKey, EditorState } from "./shared/lineEditor";
 import { loadAttachment, listCwdFiles } from "./shared/attachments";
 import { theme, modeColors, ICON, Mode, THREAD_BORDER } from "./shared/theme";
-import { resolveUiMode, footerHints, Hint } from "./shared/keymap";
+import { resolveUiMode, footerHints, Hint, cardKey, keyRepeat } from "./shared/keymap";
 import { HitClip, refreshHover, setPanes, useHitbox, pointerLeave } from "./shared/mouse";
 import { animationsOn, setAnimations, useColorTween, mix, useTween } from "./shared/anim";
 import { copyToClipboard } from "./shared/clipboard";
@@ -37,7 +38,8 @@ import { prefs } from "./shared/settings";
 import { discordPresence } from "./discord/DiscordPresence";
 import { lspInstallEvents, serverLabel } from "./lsp/installer";
 import { globalCommandRegistry } from "./plugins/registry.js";
-import { useSlashCommands, conversationFrom } from "./hooks/useSlashCommands";
+import { useSlashCommands, conversationFrom, type QueuedTask } from "./hooks/useSlashCommands";
+import { Presence } from "./hub/presence";
 import { loadInstructions } from "./agent/projectInstructions";
 
 type AgentStatus = "idle" | "running" | "thinking" | "error";
@@ -46,6 +48,10 @@ interface ConfirmRequest {
   reason: string;
   diffPreview?: import("./agent/AgentRuntime").DiffPreview;
   dangerous?: boolean;
+  /** Only allow and deny: no "trust this folder". */
+  once?: boolean;
+  /** A foreign agent's request: answered here, not by the running turn. */
+  answer?: (allowed: boolean) => void;
 }
 interface AppProps {
   initialCommand?: string;
@@ -104,6 +110,11 @@ export const App: React.FC<AppProps> = ({
   const [tokenCount, setTokenCount] = useState(0);
   const [history, setHistory] = useState<string[]>(() => cm.getHistory());
   const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
+  // When the card on screen was first drawn, and the last key: y, t and n wait
+  // a moment after a card opens and ignore a held key (shared/keymap.ts).
+  const cardShownRef = useRef<{ card: ConfirmRequest | null; at: number }>({ card: null, at: 0 });
+  if (cardShownRef.current.card !== confirm) cardShownRef.current = { card: confirm, at: Date.now() };
+  const lastKeyRef = useRef({ ch: "", at: 0 });
   // Text and cursor are ONE state: Ink re-renders synchronously after every
   // single state change here, so two separate states would briefly show (and
   // hand the next key) new text with the old cursor.
@@ -162,7 +173,7 @@ export const App: React.FC<AppProps> = ({
   /** An automatic save of an earlier session exists for this folder. */
   const [canContinue] = useState(() => !resume && !!cm.loadSession(cm.autosaveName(cwd))?.length);
 
-  const taskQueueRef = useRef<string[]>([]);
+  const taskQueueRef = useRef<QueuedTask[]>([]);
   const crashCompactRef = useRef(false);
   const agentRef = useRef<AgentRuntime | null>(null);
   const toolMsgsRef = useRef<import("./shared/types").Message[]>([]);
@@ -179,6 +190,7 @@ export const App: React.FC<AppProps> = ({
   const s = useRef({
     agentStatus,
     isRunning: false,
+    confirmOpen: false,
     attachments,
     mode,
     pickerIdx,
@@ -189,6 +201,7 @@ export const App: React.FC<AppProps> = ({
   s.current = {
     agentStatus,
     isRunning: agentStatus === "thinking" || agentStatus === "running",
+    confirmOpen: !!confirm,
     attachments,
     mode,
     pickerIdx,
@@ -207,7 +220,17 @@ export const App: React.FC<AppProps> = ({
       .reduce((sum, m) => sum + (m.tokenCount ?? 0), 0) + tokenCount;
 
   // Slash-command picker: filter commands when input starts with /
-  const allSlashCmds = [...BUILTIN_COMMANDS, ...pluginCmds];
+  // Reads the disk, so only while a "/" is being typed. Built-ins and plugin
+  // commands win over a skill of the same name, so it is not offered.
+  const slashOpen = inputValue.startsWith("/");
+  const skillCmds = useMemo(() => {
+    if (!slashOpen) return [];
+    const reserved = reservedCommands();
+    return enabledSkills(cwd)
+      .filter((s) => !reserved.has(s.name))
+      .map((s) => ({ cmd: `/${s.name}`, description: s.description.slice(0, 80) }));
+  }, [slashOpen, cwd]);
+  const allSlashCmds = [...BUILTIN_COMMANDS, ...skillCmds, ...pluginCmds];
   const slashCmds =
     inputValue.startsWith("/") &&
     !inputValue.includes("\n") &&
@@ -479,7 +502,7 @@ export const App: React.FC<AppProps> = ({
     setEditorState(next);
   };
 
-  const { handleSubmit } = useSlashCommands({
+  const { handleSubmit, cancelDelivered } = useSlashCommands({
     cwd,
     exit,
     addMsg,
@@ -788,6 +811,7 @@ export const App: React.FC<AppProps> = ({
     if (!agentRef.current) return false;
     agentRef.current.abort();
     agentRef.current = null;
+    cancelDelivered();
     taskQueueRef.current = [];
     if (tokenFlushRef.current) {
       clearTimeout(tokenFlushRef.current);
@@ -886,6 +910,7 @@ export const App: React.FC<AppProps> = ({
       if (p.discord) discordPresence.connect().then(() => discordPresence.update(agentStatus, cwd)).catch(() => undefined);
       else discordPresence.destroy().catch(() => undefined);
     }
+    if (id === "hub") Presence.get().refresh();
     setConfigVersion((n) => n + 1);
   };
 
@@ -906,6 +931,9 @@ export const App: React.FC<AppProps> = ({
   // One handler per UI mode, dispatched on the mode that owns the keyboard.
   // Modes are exclusive, so a key can never be claimed by two handlers.
   useInput((ch, key) => {
+    const now = Date.now();
+    const repeat = keyRepeat(lastKeyRef.current, ch, now);
+    lastKeyRef.current = { ch, at: now };
     // Ctrl+C first: close whatever is on top, else abort the run, else clear
     // the prompt, else quit.
     if (key.ctrl && ch === "c") {
@@ -925,7 +953,11 @@ export const App: React.FC<AppProps> = ({
           setInfoScroll(0);
           return;
         default:
-          if (abortRun()) {
+          if (confirm?.answer) {
+            // A foreign agent's request is on top: ctrl+c denies it.
+            confirm.answer(false);
+            setConfirm(null);
+          } else if (abortRun()) {
             // stopped
           } else if (inputValue) {
             clearInput();
@@ -960,18 +992,25 @@ export const App: React.FC<AppProps> = ({
         }
         return;
 
-      case "confirm":
-        if (ch === "y" || ch === "Y") {
-          agentRef.current?.confirm(true, false);
-          setConfirm(null);
-        } else if (ch === "t" || ch === "T") {
-          agentRef.current?.confirm(true, true);
-          setConfirm(null);
-        } else if (ch === "n" || ch === "N" || key.escape) {
-          agentRef.current?.confirm(false, false);
-          setConfirm(null);
+      case "confirm": {
+        const act = cardKey(now, cardShownRef.current.at, repeat);
+        if (act === "ignore") return;
+        if (act === "prompt") {
+          // The card just opened: this key was typed for the prompt. Enter sends nothing while the card is up.
+          const typed = editKey(editorRef.current, ch, key, Math.max(1, editorW - 1));
+          if (typed.kind === "edit") applyEdit(typed.state);
+          return;
         }
+        const answer = (allowed: boolean, trust: boolean) => {
+          if (confirm?.answer) confirm.answer(allowed);
+          else agentRef.current?.confirm(allowed, trust);
+          setConfirm(null);
+        };
+        if (ch === "y" || ch === "Y") answer(true, false);
+        else if ((ch === "t" || ch === "T") && !confirm?.once) answer(true, true);
+        else if (ch === "n" || ch === "N" || key.escape) answer(false, false);
         return;
+      }
 
       case "picker":
         if (key.upArrow) {
@@ -1490,7 +1529,7 @@ export const App: React.FC<AppProps> = ({
               footer={[
                 { text: "y", color: theme.textBright },
                 { text: " allow   ", color: theme.textMuted },
-                ...(!confirm.dangerous
+                ...(!confirm.dangerous && !confirm.once
                   ? [
                       { text: "t", color: theme.textBright },
                       { text: " trust this folder   ", color: theme.textMuted },

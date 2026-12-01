@@ -35,6 +35,9 @@ export class LspClient extends EventEmitter {
     const command = shell && /\s/.test(this.command) ? `"${this.command}"` : this.command
     this.proc = spawn(command, this.spawnArgs, {
       cwd: this.workDir,
+      // cmd.exe looks in the current folder (the project) before PATH, also for
+      // the `node` an npm shim starts. This turns that off.
+      env: { ...process.env, NoDefaultCurrentDirectoryInExePath: '1' },
       stdio: ['pipe', 'pipe', 'pipe'],
       shell,
       windowsHide: true,

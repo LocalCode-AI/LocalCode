@@ -1,6 +1,8 @@
 import { ToolCall, ToolResult } from '../../shared/types'
 import { globalRegistry } from '../../plugins/registry.js'
 import { runShell } from './shell'
+import { activateSkill } from '../../skills/skills'
+import { runHubTool } from '../../hub/tools'
 import {
   readFileTool, writeFileTool, appendFileTool, editFileTool,
   deleteFileTool, moveFileTool, copyFileTool, createDirTool,
@@ -9,23 +11,27 @@ import {
 import { webFetchTool, httpRequestTool } from './network'
 import { webSearchTool } from './webSearch'
 import { lspCheckTool, lspHoverTool, lspDefinitionTool } from './lsp'
-import { gitBranchTool, gitStashTool, runTestsTool } from './git'
+import { gitBranchTool, gitCommitTool, gitLogTool, gitStashTool, runTestsTool } from './git'
 
 /**
  * Run one tool call. `onOutput` streams the live output of long-running tools
- * (shell commands, test runs) to the UI while they work.
+ * (shell commands, test runs) to the UI while they work; an aborted `signal`
+ * kills the commands they started.
  */
 export async function executeTool(
   toolCall: ToolCall,
   cwd: string,
   onOutput?: (chunk: string) => void,
+  /** Tags file changes for undo, and tells the hub tools which chat is calling (a chat id). */
+  owner?: string,
+  signal?: AbortSignal,
 ): Promise<ToolResult> {
   const { tool, arguments: args } = toolCall
   try {
     switch (tool) {
       // ── Shell ─────────────────────────────────────────────────────────────────
       case 'run_shell':
-        return runShell(String(args.command || ''), String(args.cwd || cwd), onOutput)
+        return runShell(String(args.command || ''), String(args.cwd || cwd), onOutput, signal)
 
       // ── File system ───────────────────────────────────────────────────────────
       case 'read_file':
@@ -37,17 +43,17 @@ export async function executeTool(
           args.format     ? String(args.format)      : undefined,
         )
       case 'write_file':
-        return writeFileTool(String(args.path || ''), String(args.content || ''), cwd)
+        return writeFileTool(String(args.path || ''), String(args.content || ''), cwd, owner)
       case 'append_file':
-        return appendFileTool(String(args.path || ''), String(args.content || ''), cwd)
+        return appendFileTool(String(args.path || ''), String(args.content || ''), cwd, owner)
       case 'edit_file':
-        return editFileTool(String(args.path || ''), String(args.old || ''), String(args.new || ''), cwd)
+        return editFileTool(String(args.path || ''), String(args.old || ''), String(args.new || ''), cwd, owner)
       case 'delete_file':
-        return deleteFileTool(String(args.path || ''), cwd, Boolean(args.recursive))
+        return deleteFileTool(String(args.path || ''), cwd, Boolean(args.recursive), owner)
       case 'move_file':
-        return moveFileTool(String(args.from || ''), String(args.to || ''), cwd)
+        return moveFileTool(String(args.from || ''), String(args.to || ''), cwd, owner)
       case 'copy_file':
-        return copyFileTool(String(args.from || ''), String(args.to || ''), cwd)
+        return copyFileTool(String(args.from || ''), String(args.to || ''), cwd, owner)
       case 'create_dir':
         return createDirTool(String(args.path || ''), cwd)
       case 'list_files':
@@ -59,16 +65,13 @@ export async function executeTool(
 
       // ── Git ───────────────────────────────────────────────────────────────────
       case 'git_status':
-        return runShell('git status', cwd)
+        return runShell('git status', cwd, undefined, signal)
       case 'git_diff':
-        return runShell(args.staged ? 'git diff --staged' : 'git diff', cwd)
+        return runShell(args.staged ? 'git diff --staged' : 'git diff', cwd, undefined, signal)
       case 'git_log':
-        return runShell(`git log --oneline -${Number(args.limit) || 20}`, cwd)
+        return gitLogTool(args.limit, cwd, signal)
       case 'git_commit':
-        return runShell(
-          `git add -A && git commit -m ${JSON.stringify(String(args.message || 'chore: update'))}`,
-          cwd,
-        )
+        return gitCommitTool(String(args.message || 'chore: update'), cwd, signal)
       case 'git_branch':
         return gitBranchTool(String(args.action || 'list'), String(args.name || ''), cwd)
       case 'git_stash':
@@ -76,7 +79,7 @@ export async function executeTool(
 
       // ── Testing ───────────────────────────────────────────────────────────────
       case 'run_tests':
-        return runTestsTool(cwd, onOutput)
+        return runTestsTool(cwd, onOutput, signal)
 
       // ── Network ───────────────────────────────────────────────────────────────
       case 'web_search':
@@ -90,6 +93,19 @@ export async function executeTool(
           args.headers as Record<string, string> | undefined,
           args.body,
         )
+
+      // ── Skills ────────────────────────────────────────────────────────────────
+      case 'use_skill': {
+        const r = activateSkill(String(args.name || ''), cwd)
+        return r.ok ? { success: true, output: r.text } : { success: false, output: '', error: r.error }
+      }
+
+      // ── Other agents ──────────────────────────────────────────────────────────
+      case 'agents_list':
+      case 'agent_read':
+      case 'agent_send':
+      case 'agent_start':
+        return runHubTool(tool, args, owner, { signal, cwd })
 
       // ── LSP / Diagnostics ─────────────────────────────────────────────────────
       case 'lsp_check':

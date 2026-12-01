@@ -1,17 +1,19 @@
 import { resolve } from 'path'
 import { ToolResult } from '../../shared/types'
-import { lspCheck } from '../../lsp/LspRunner'
+import { lspCheck, skippedNote } from '../../lsp/LspRunner'
 import { LspManager } from '../../lsp/LspManager'
 
 export async function lspCheckTool(targetPath: string, cwd: string): Promise<ToolResult> {
   const resolved = targetPath === '.' ? undefined : resolve(cwd, targetPath)
-  const { diagnostics, tool, error } = await lspCheck(cwd, resolved)
+  const { diagnostics, tool, error, skipped } = await lspCheck(cwd, resolved)
+  // Some checkers ran and others did not: say which. (When none ran, the error says so.)
+  const note = skipped && tool !== 'none' ? `\n\n${skippedNote(skipped)}` : ''
 
   if (error && diagnostics.length === 0) {
     return { success: false, output: '', error }
   }
   if (diagnostics.length === 0) {
-    return { success: true, output: `✓ No issues found  (${tool})` }
+    return { success: true, output: `✓ No issues found  (${tool})${note}` }
   }
 
   const errors   = diagnostics.filter(d => d.severity === 'error').length
@@ -27,7 +29,7 @@ export async function lspCheckTool(targetPath: string, cwd: string): Promise<Too
 
   return {
     success: errors === 0,
-    output: lines.join('\n'),
+    output: lines.join('\n') + note,
     error: errors > 0 ? `${errors} error(s)` : undefined,
   }
 }

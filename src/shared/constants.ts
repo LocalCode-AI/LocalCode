@@ -92,6 +92,7 @@ export const BUILTIN_COMMANDS = [
   { cmd: '/config provider ollama',   description: 'Use Ollama (localhost:11434)' },
   { cmd: '/config provider lmstudio', description: 'Use LM Studio (localhost:1234)' },
   { cmd: '/config url ',          description: 'Set base URL' },
+  { cmd: '/skills',               description: 'List skills, turn them on or off' },
   { cmd: '/rules',                description: 'Show the project instructions the agent gets' },
   { cmd: '/tools',                description: 'List the tools the agent can use' },
   { cmd: '/keys',                 description: 'Keyboard shortcuts' },

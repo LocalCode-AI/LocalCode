@@ -48,7 +48,7 @@ export class Session {
   /** What the app put on the clipboard (OSC 52). */
   clipboard = ''
 
-  constructor({ cols = 100, rows = 30, cwd = ROOT, home = makeHome(), args = [] as string[] } = {}) {
+  constructor({ cols = 100, rows = 30, cwd = ROOT, home = makeHome(), args = [] as string[], env = {} as Record<string, string> } = {}) {
     this.term = new Terminal({ cols, rows, allowProposedApi: true })
     this.term.parser.registerOscHandler(52, (data) => {
       const b64 = data.split(';')[1] ?? ''
@@ -60,8 +60,9 @@ export class Session {
       cols,
       rows,
       cwd,
-      // Never touch the real clipboard from a test.
-      env: { ...process.env, USERPROFILE: home, HOME: home, FORCE_COLOR: '3', CI: '', LOCALCODE_NO_NATIVE_CLIPBOARD: '1' },
+      // Never touch the real clipboard from a test. LOCALCODE_HOME also gives
+      // the app a hub of its own instead of the user's.
+      env: { ...process.env, LOCALCODE_HOME: home, USERPROFILE: home, HOME: home, FORCE_COLOR: '3', CI: '', LOCALCODE_NO_NATIVE_CLIPBOARD: '1', ...env },
     })
     this.proc.onData((d) => this.term.write(d))
     this.proc.onExit(() => {

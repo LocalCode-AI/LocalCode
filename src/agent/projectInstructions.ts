@@ -5,7 +5,7 @@
 
 import { readFileSync, statSync } from 'fs'
 import { join } from 'path'
-import * as os from 'os'
+import { localcodeHome } from '../shared/home'
 
 export const PROJECT_FILES = ['LOCALCODE.md', 'AGENTS.md']
 /** Long files are cut: they share the context window with the task. */
@@ -30,7 +30,7 @@ function readSmall(path: string): string | null {
 }
 
 export function globalInstructionsPath(): string {
-  return join(os.homedir(), '.localcode', 'LOCALCODE.md')
+  return join(localcodeHome(), 'LOCALCODE.md')
 }
 
 /** The project file that applies in `dir`, if any. */

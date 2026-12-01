@@ -8,10 +8,11 @@
 import { spawn, execFile } from 'child_process'
 import { EventEmitter } from 'events'
 import { existsSync, mkdirSync } from 'fs'
+import { localcodeHome } from '../shared/home.js'
 import { homedir } from 'os'
-import { join, delimiter } from 'path'
+import { delimiter, isAbsolute, join, relative, resolve } from 'path'
 
-export const LSP_DIR = join(homedir(), '.localcode', 'lsp')
+export const LSP_DIR = join(localcodeHome(), 'lsp')
 
 /** How to start a server: the program and the arguments before its own. */
 export interface ServerCommand {
@@ -24,8 +25,11 @@ export interface ServerCommand {
 interface Recipe {
   /** Shown to the user. */
   label: string
-  /** Where an installed copy that works for `workDir` is found, or null. */
-  find(workDir?: string): Promise<ServerCommand | null>
+  /**
+   * Where an installed copy that works for `workDir` is found, or null.
+   * Not `trusted`: only a copy that runs none of the project's code, and none from a folder of the project.
+   */
+  find(workDir?: string, trusted?: boolean): Promise<ServerCommand | null>
   /** The install steps, or why it cannot be installed here. */
   install(): Promise<{ steps: Array<{ cmd: string; args: string[] }> } | { reason: string }>
 }
@@ -35,11 +39,21 @@ export const lspInstallEvents = new EventEmitter()
 
 const isWin = process.platform === 'win32'
 
-/** A program on PATH (with Windows' .cmd/.exe endings), or null. */
-export function onPath(program: string): string | null {
+/** Whether `dir` is `root` or inside it. */
+const inside = (dir: string, root: string) => {
+  const rel = relative(root, dir)
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+}
+
+/**
+ * A program on PATH (with Windows' .cmd/.exe endings), or null. With `outside`,
+ * never one from that folder or below it, nor from a relative PATH entry.
+ */
+export function onPath(program: string, outside?: string): string | null {
   const exts = isWin ? (process.env.PATHEXT || '.EXE;.CMD;.BAT').split(';').map((e) => e.toLowerCase()) : ['']
   for (const dir of (process.env.PATH || '').split(delimiter)) {
     if (!dir) continue
+    if (outside && (!isAbsolute(dir) || inside(resolve(dir), outside))) continue
     for (const ext of exts) {
       const full = join(dir, program + ext)
       if (existsSync(full)) return full
@@ -50,7 +64,8 @@ export function onPath(program: string): string | null {
 
 function output(cmd: string, args: string[]): Promise<string | null> {
   return new Promise((resolve) => {
-    execFile(cmd, args, { timeout: 8000, windowsHide: true }, (err, stdout) => resolve(err ? null : stdout.trim()))
+    // Never from the project folder the app may run in: Windows looks for programs there first.
+    execFile(cmd, args, { cwd: homedir(), timeout: 8000, windowsHide: true }, (err, stdout) => resolve(err ? null : stdout.trim()))
   })
 }
 
@@ -69,13 +84,14 @@ const npmBin = (name: string) => join(LSP_DIR, 'node_modules', '.bin', isWin ? `
 const RECIPES: Record<string, Recipe> = {
   typescript: {
     label: 'typescript-language-server',
-    async find(workDir) {
+    async find(workDir, trusted = true) {
       // LocalCode's own copy comes with TypeScript, so it works in any project.
       const tsserver = join(LSP_DIR, 'node_modules', 'typescript', 'lib', 'tsserver.js')
       if (existsSync(npmBin('typescript-language-server')) && existsSync(tsserver)) {
         return { command: npmBin('typescript-language-server'), args: [], initOptions: { tsserver: { path: tsserver } } }
       }
-      // One on PATH needs TypeScript in the project itself.
+      // One on PATH needs TypeScript in the project itself, which is the project's code: only when trusted.
+      if (!trusted) return null
       const p = onPath('typescript-language-server')
       if (p && (!workDir || existsSync(join(workDir, 'node_modules', 'typescript')))) return { command: p, args: [] }
       return null
@@ -108,10 +124,11 @@ const RECIPES: Record<string, Recipe> = {
   },
   gopls: {
     label: 'gopls',
-    async find() {
-      const p = onPath('gopls')
+    async find(workDir, trusted = true) {
+      const p = onPath('gopls', trusted ? undefined : workDir)
       if (p) return { command: p, args: [] }
-      const gopath = onPath('go') ? await output('go', ['env', 'GOPATH']) : null
+      const go = onPath('go', trusted ? undefined : workDir)
+      const gopath = go ? await output(go, ['env', 'GOPATH']) : null
       const bin = gopath ? join(gopath, 'bin', isWin ? 'gopls.exe' : 'gopls') : ''
       return bin && existsSync(bin) ? { command: bin, args: [] } : null
     },
@@ -136,8 +153,8 @@ const RECIPES: Record<string, Recipe> = {
   },
   clangd: {
     label: 'clangd',
-    async find() {
-      const p = onPath('clangd')
+    async find(workDir, trusted = true) {
+      const p = onPath('clangd', trusted ? undefined : workDir)
       return p ? { command: p, args: [] } : null
     },
     async install() {
@@ -153,9 +170,9 @@ export function serverLabel(name: string): string {
   return RECIPES[name]?.label ?? name
 }
 
-/** The installed server, if there is one. */
-export async function findServer(name: string, workDir?: string): Promise<ServerCommand | null> {
-  return (await RECIPES[name]?.find(workDir)) ?? null
+/** The installed server, if there is one; `trusted` as in Recipe.find. */
+export async function findServer(name: string, workDir?: string, trusted = true): Promise<ServerCommand | null> {
+  return (await RECIPES[name]?.find(workDir, trusted)) ?? null
 }
 
 function runStep(name: string, cmd: string, args: string[]): Promise<{ ok: boolean; out: string }> {
@@ -168,7 +185,8 @@ function runStep(name: string, cmd: string, args: string[]): Promise<{ ok: boole
     }
     try {
       // npm and friends are .cmd files on Windows, which need a shell.
-      const p = spawn(cmd, args, { shell: isWin, windowsHide: true, timeout: 5 * 60_000 })
+      // From the home folder, not the project the app may run in: a shell there would find its npm.cmd first.
+      const p = spawn(cmd, args, { cwd: homedir(), shell: isWin, windowsHide: true, timeout: 5 * 60_000 })
       p.stdout?.on('data', take)
       p.stderr?.on('data', take)
       p.on('error', (e) => resolve({ ok: false, out: e.message }))
@@ -185,7 +203,7 @@ const installing = new Map<string, Promise<ServerCommand | null>>()
  * Install a server and return how to start it. Several callers asking at
  * once share one install.
  */
-export function installServer(name: string, workDir?: string): Promise<ServerCommand | null> {
+export function installServer(name: string, workDir?: string, trusted = true): Promise<ServerCommand | null> {
   const running = installing.get(name)
   if (running) return running
   const job = (async () => {
@@ -205,7 +223,7 @@ export function installServer(name: string, workDir?: string): Promise<ServerCom
         return null
       }
     }
-    const found = await recipe.find(workDir)
+    const found = await recipe.find(workDir, trusted)
     lspInstallEvents.emit(
       'done',
       name,

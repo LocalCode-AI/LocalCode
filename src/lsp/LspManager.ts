@@ -22,6 +22,20 @@ const SERVER_DEFS: ServerDef[] = [
   { name: 'clangd', command: 'clangd', args: ['--stdio'], extensions: ['.c', '.cc', '.cpp', '.h', '.hpp', '.cxx'], languageId: 'cpp' },
 ]
 
+/**
+ * Servers that run the project's own code: rust-analyzer builds it (build
+ * scripts, proc macros), and pylsp imports modules from the folder it runs in.
+ * They start only in a folder you trust. Others start there too, but only from
+ * a copy that uses none of the project's code (installer.ts).
+ */
+const RUNS_PROJECT_CODE: Record<string, string> = {
+  'rust-analyzer': "it runs this project's build scripts and proc macros",
+  pylsp: 'it can import code from this project',
+}
+
+/** Why a server does not start in a folder you have not trusted. */
+export const UNTRUSTED_LSP = 'and the folder is not trusted (/trust . trusts it)'
+
 function defForExt(ext: string): ServerDef | null {
   return SERVER_DEFS.find(d => d.extensions.includes(ext)) ?? null
 }
@@ -48,6 +62,12 @@ export class LspManager {
     }
     this.lastProblem = ''
 
+    const trusted = ConfigManager.getInstance().isTrusted(workDir)
+    if (!trusted && RUNS_PROJECT_CODE[def.name]) {
+      this.lastProblem = `Skipped ${serverLabel(def.name)}: ${RUNS_PROJECT_CODE[def.name]}, ${UNTRUSTED_LSP}.`
+      return null
+    }
+
     const k = this.key(def.name, workDir)
     const existing = this.clients.get(k)
     if (existing?.isRunning) return { client: existing, def }
@@ -55,12 +75,14 @@ export class LspManager {
 
     // The installed server, or one installed now (settings: agent →
     // install language servers).
-    let found = await findServer(def.name, workDir)
+    let found = await findServer(def.name, workDir, trusted)
     if (!found && ConfigManager.getInstance().get().lsp?.autoInstall !== false) {
-      found = await installServer(def.name, workDir)
+      found = await installServer(def.name, workDir, trusted)
     }
     if (!found) {
-      this.lastProblem = `No ${serverLabel(def.name)} for ${ext} files. /lsp install ${def.name} installs it.`
+      // Untrusted, a server that would use the project's own TypeScript was left out on purpose.
+      const own = trusted ? '' : " One that would use the project's own code runs only in a trusted folder."
+      this.lastProblem = `No ${serverLabel(def.name)} for ${ext} files. /lsp install ${def.name} installs it.${own}`
       return null
     }
 

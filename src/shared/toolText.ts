@@ -3,17 +3,20 @@
 
 import { relative, isAbsolute } from 'path'
 
-/** A path as the user thinks of it: relative to the project when inside it. */
-export function nicePath(p: unknown): string {
+const nice = (p: unknown, base?: string) => nicePath(p, base)
+
+/** A path as the user thinks of it: relative to the project (`base`, the TUI's cwd by default) when inside it. */
+export function nicePath(p: unknown, base: string = process.cwd()): string {
   const s = String(p ?? '')
   if (!s) return '.'
   if (!isAbsolute(s)) return s.replace(/\\/g, '/')
-  const rel = relative(process.cwd(), s)
+  const rel = relative(base, s)
   return (rel && !rel.startsWith('..') && !isAbsolute(rel) ? rel : s).replace(/\\/g, '/')
 }
 
-/** What a tool call does, as a lowercase verb and its target. */
-export function describeTool(tool: string, a: Record<string, unknown>): [string, string] {
+/** What a tool call does, as a lowercase verb and its target; paths read relative to `base`. */
+export function describeTool(tool: string, a: Record<string, unknown>, base?: string): [string, string] {
+  const nicePath = (p: unknown) => nice(p, base)
   switch (tool) {
     case 'run_shell': return ['run', String(a.command ?? '')]
     case 'read_file': return ['read', nicePath(a.path)]
@@ -35,6 +38,13 @@ export function describeTool(tool: string, a: Record<string, unknown>): [string,
     case 'git_stash': return ['git', `stash ${String(a.action || 'push')}`]
     case 'run_tests': return ['test', '']
     case 'web_search': return ['search', `web "${String(a.query ?? '')}"`]
+    case 'agents_list': return ['agents', '']
+    case 'agent_read': return ['read agent', String(a.id ?? '')]
+    case 'agent_send': return ['send', String(a.id ?? '')]
+    case 'agent_start': return ['start', String(a.agent ?? '')]
+    // A foreign agent's permission request, shown in the chat that started it.
+    case 'agent_permission': return [`${String(a.agent ?? 'agent')}:`, String(a.title ?? '')]
+    case 'use_skill': return ['skill', String(a.name ?? '')]
     case 'web_fetch': return ['fetch', String(a.url ?? '')]
     case 'http_request': return [String(a.method || 'get').toLowerCase(), String(a.url ?? '')]
     case 'lsp_check': return ['check', nicePath(a.path || '.')]

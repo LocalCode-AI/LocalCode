@@ -1,8 +1,9 @@
 import * as fs from 'fs'
 import * as path from 'path'
-import * as os from 'os'
+import { localcodeHome } from './home'
 
-const CACHE_FILE = path.join(os.homedir(), '.localcode', 'update-cache.json')
+/** Resolved per call so LOCALCODE_HOME set after import still applies. */
+const cacheFile = () => path.join(localcodeHome(), 'update-cache.json')
 const CHECK_INTERVAL = 1000 * 60 * 60 * 6  // 6 hours
 
 const NPM_PACKAGE  = 'localcode-agent'
@@ -17,6 +18,8 @@ export const INSTALL_URL = `https://github.com/${GITHUB_REPO}/releases/latest/do
 interface UpdateCache {
   checkedAt: number
   latestVersion: string | null
+  /** The GitHub release tag of latestVersion, when GitHub answered. */
+  latestTag?: string | null
   installMethod: 'npm' | 'git'
 }
 
@@ -24,6 +27,8 @@ export interface UpdateInfo {
   latestVersion: string
   installMethod: 'npm' | 'git'
   updateCommand: string
+  /** The GitHub release page of the latest version. */
+  releaseUrl: string
 }
 
 /** One command /update runs, in `cwd`. */
@@ -31,6 +36,12 @@ export interface UpdateStep {
   cmd: string
   args: string[]
   cwd?: string
+}
+
+function releaseUrlFor(tag: string | null | undefined): string {
+  return tag
+    ? `https://github.com/${GITHUB_REPO}/releases/tag/${encodeURIComponent(tag)}`
+    : `https://github.com/${GITHUB_REPO}/releases/latest`
 }
 
 // ── Install-method detection ─────────────────────────────────────────────────
@@ -107,14 +118,14 @@ export function semverGt(a: string, b: string): boolean {
 
 function readCache(): UpdateCache | null {
   try {
-    return JSON.parse(fs.readFileSync(CACHE_FILE, 'utf-8')) as UpdateCache
+    return JSON.parse(fs.readFileSync(cacheFile(), 'utf-8')) as UpdateCache
   } catch { return null }
 }
 
 function writeCache(data: UpdateCache): void {
   try {
-    fs.mkdirSync(path.dirname(CACHE_FILE), { recursive: true })
-    fs.writeFileSync(CACHE_FILE, JSON.stringify(data), 'utf-8')
+    fs.mkdirSync(path.dirname(cacheFile()), { recursive: true })
+    fs.writeFileSync(cacheFile(), JSON.stringify(data), 'utf-8')
   } catch {}
 }
 
@@ -132,7 +143,7 @@ async function fetchNpmLatest(): Promise<string | null> {
   } catch { return null }
 }
 
-async function fetchGitHubLatest(): Promise<string | null> {
+async function fetchGitHubLatest(): Promise<{ version: string; tag: string } | null> {
   try {
     const res = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
       signal: AbortSignal.timeout(6000),
@@ -140,7 +151,8 @@ async function fetchGitHubLatest(): Promise<string | null> {
     })
     if (!res.ok) return null
     const data = (await res.json()) as { tag_name?: string }
-    return typeof data.tag_name === 'string' ? versionOf(data.tag_name) : null
+    const version = typeof data.tag_name === 'string' ? versionOf(data.tag_name) : null
+    return version ? { version, tag: data.tag_name as string } : null
   } catch { return null }
 }
 
@@ -162,6 +174,7 @@ export async function checkForUpdate(currentVersion: string, opts: { force?: boo
         latestVersion: cache.latestVersion,
         installMethod: cache.installMethod,
         updateCommand: updateCommandFor(cache.installMethod),
+        releaseUrl: releaseUrlFor(cache.latestTag),
       }
     }
     return null
@@ -170,15 +183,17 @@ export async function checkForUpdate(currentVersion: string, opts: { force?: boo
   // Releases happen on GitHub, and both kinds of install update from there
   // (npm through INSTALL_URL). The npm registry is only a fallback for when
   // GitHub can't be reached.
-  const latest = (await fetchGitHubLatest()) ?? (await fetchNpmLatest())
+  const gh = await fetchGitHubLatest()
+  const latest = gh?.version ?? (await fetchNpmLatest())
 
-  writeCache({ checkedAt: Date.now(), latestVersion: latest, installMethod })
+  writeCache({ checkedAt: Date.now(), latestVersion: latest, latestTag: gh?.tag ?? null, installMethod })
 
   if (latest && semverGt(latest, currentVersion)) {
     return {
       latestVersion: latest,
       installMethod,
       updateCommand: updateCommandFor(installMethod),
+      releaseUrl: releaseUrlFor(gh?.tag),
     }
   }
   return null
@@ -186,5 +201,5 @@ export async function checkForUpdate(currentVersion: string, opts: { force?: boo
 
 /** The newest released version, or null when neither GitHub nor npm answers. */
 export async function latestVersion(): Promise<string | null> {
-  return (await fetchGitHubLatest()) ?? (await fetchNpmLatest())
+  return (await fetchGitHubLatest())?.version ?? (await fetchNpmLatest())
 }

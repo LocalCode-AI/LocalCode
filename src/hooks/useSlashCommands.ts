@@ -1,4 +1,5 @@
-import { useCallback, useRef, MutableRefObject } from 'react'
+import { useCallback, useEffect, useRef, MutableRefObject } from 'react'
+import { EventEmitter } from 'events'
 import { AgentMessage, Attachment, ToolCall, ToolResult } from '../shared/types'
 import { AgentRuntime, DiffPreview, PLAN_ALLOWED_TOOLS } from '../agent/AgentRuntime'
 import { ConfigManager } from '../config/ConfigManager'
@@ -6,7 +7,7 @@ import { runShell, runProgram } from '../agent/tools/shell'
 import { checkpoints, displayPath } from '../agent/checkpoints'
 import { describeTool } from '../shared/toolText'
 import { LLMRouter } from '../llm/LLMRouter'
-import { lspCheck } from '../lsp/LspRunner'
+import { lspCheck, skippedNote } from '../lsp/LspRunner'
 import { LspManager } from '../lsp/LspManager'
 import {
   installPlugin,
@@ -15,18 +16,24 @@ import {
 } from '../plugins/installer.js'
 import { globalRegistry, globalCommandRegistry } from '../plugins/registry.js'
 import { loadPlugins, reloadPlugin } from '../plugins/loader.js'
-import { COMPACT_SUMMARY_PROMPT } from '../shared/prompts'
+import { expandSkillCommand, reservedCommands, skillsCommand, untrustedSkillHint } from '../skills/skills'
+import { COMPACT_SUMMARY_PROMPT, REVIEW_PROMPT, fromAgent } from '../shared/prompts'
 import { INSTRUCTIONS_TEMPLATE, projectInstructionsPath, loadInstructions } from '../agent/projectInstructions'
 import { TOOL_SCHEMAS } from '../agent/toolSchemas'
 import { writeFileSync, existsSync } from 'fs'
 import { join, basename } from 'path'
 import { execFile } from 'child_process'
 import { loadAttachment, listCwdFiles } from '../shared/attachments'
-import { parseThinking, answerText } from '../shared/utils'
+import { parseThinking, answerText, stripControl } from '../shared/utils'
+import { IMPLEMENT_INTENT } from '../shared/intent'
 import { Message } from '../shared/types'
 import { getAppVersion } from '../shared/version'
 import { installInfo, latestVersion, semverGt, updateSteps } from '../shared/updateChecker'
 import { KNOWN_SERVERS, findServer, installServer, serverLabel, LSP_DIR } from '../lsp/installer'
+import { titleFrom } from '../core/ChatSession'
+import { newChatId } from '../core/chatStore'
+import { Presence, type PresenceTarget } from '../hub/presence'
+import type { PermissionAsk } from '../hub/types'
 
 
 interface ConfirmRequest {
@@ -34,11 +41,36 @@ interface ConfirmRequest {
   reason: string
   diffPreview?: DiffPreview
   dangerous?: boolean
+  /** Only allow and deny: no "trust this folder". */
+  once?: boolean
+  /** A foreign agent's request: answered here, not by the running turn. */
+  answer?: (allowed: boolean) => void
 }
+
+/** A foreign agent's permission request, waiting for the screen or on it. */
+interface ForeignAsk { req: PermissionAsk; resolve: (allowed: boolean) => void }
+
+/** A prompt another agent sent through the hub, waiting for or running its turn. */
+interface Delivered {
+  text: string
+  from: string
+  hops: number
+  resolve: (answer: string) => void
+  reject: (err: Error) => void
+  settled: boolean
+}
+
+/** The agent turn running now; `delivered` when another agent's prompt started it. */
+interface Turn { delivered: Delivered | null; error: string }
+
+/** A typed follow-up, or a delivered prompt; both wait for the running turn. */
+export type QueuedTask = string | Delivered
 
 interface SlashCommandsState {
   agentStatus: string
   isRunning: boolean
+  /** A permission prompt is on screen. */
+  confirmOpen: boolean
   attachments: Attachment[]
   mode: 'build' | 'plan' | 'debug'
   pickerIdx: number
@@ -84,7 +116,7 @@ interface SlashCommandsOptions {
   copyText: (text: string, what: string) => void
   s: MutableRefObject<SlashCommandsState>
   agentRef: MutableRefObject<AgentRuntime | null>
-  taskQueueRef: MutableRefObject<string[]>
+  taskQueueRef: MutableRefObject<QueuedTask[]>
   crashCompactRef: MutableRefObject<boolean>
   tokenBufRef: MutableRefObject<string>
   tokenCntRef: MutableRefObject<number>
@@ -93,13 +125,6 @@ interface SlashCommandsOptions {
   streamInThinkingRef: MutableRefObject<boolean>
   agentStartTimeRef: MutableRefObject<number>
 }
-
-/**
- * "Carry out the plan" in German or English: umsetzen, setz … um, mach nach
- * Plan, wie geplant, implement, mach das, los, go ahead, follow the plan …
- */
-const IMPLEMENT_INTENT =
-  /\b(umsetzen|setz\w*\b.*\bum\b|implementier(e|en|st|t)?|implement|ausf(ü|ue)hren|f(ü|ue)hr\w*\b.*\baus\b|mach\w*\s+(es|das|mal|los|weiter|nach|so)|nach\s+(dem\s+|deinem\s+|diesem\s+)?plan|wie\s+geplant|leg\s+los|los\s+geht|go\s+ahead|do\s+it|execute|build\s+it|apply\s+(it|the\s+plan)|follow\s+(the|this|your)\s+plan|according\s+to\s+(the|this|your)\s+plan|start\s+(coding|building))\b|^(go|los|mach|ja\s+mach|yes\s+do\s+it)[\s!.]*$/i
 
 /** Shell passthrough output kept in the transcript; the rest is summarised. */
 const SHELL_OUTPUT_LINES = 200
@@ -148,9 +173,449 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
     setLiveOutput(null)
   }
 
+  // ── The hub ───────────────────────────────────────────────────────────────
+  // This session is one chat on the agent hub. A prompt another agent delivers
+  // waits like a typed follow-up, shows as theirs, and its turn's answer goes back.
+  const turnRef = useRef<Turn | null>(null)
+  const permissionRef = useRef(false)
+  const lastAnswerRef = useRef<string | null>(null)
+  /** The chat's name on the hub: from the first prompt, the folder until then. */
+  const titleRef = useRef('')
+  // The runtime's owner id for this chat, so the agent tools know which chat calls them.
+  // /new and /clear start a fresh chat, so a new id (agent_send approvals do not carry over).
+  const chatIdRef = useRef(newChatId())
+  const hubRef = useRef<{ events: EventEmitter; target: PresenceTarget } | null>(null)
+  const runTaskRef = useRef<(input: string, skillCmd: ReturnType<typeof expandSkillCommand>, delivered?: Delivered) => Promise<void>>()
+  const emitState = () => { hubRef.current?.events.emit('state') }
+
+  const settle = (d: Delivered, r: string | Error) => {
+    if (d.settled) return
+    d.settled = true
+    if (typeof r === 'string') d.resolve(r)
+    else d.reject(r)
+  }
+
+  const endTurn = (turn: Turn) => {
+    if (turnRef.current !== turn) return
+    turnRef.current = null
+    permissionRef.current = false
+    emitState()
+  }
+
+  /** Takes the delivered prompts out of the queue; typed ones stay. */
+  const dropDelivered = (): Delivered[] => {
+    const q = taskQueueRef.current
+    taskQueueRef.current = q.filter((x) => typeof x === 'string')
+    return q.filter((x): x is Delivered => typeof x !== 'string')
+  }
+
+  const startDelivered = (d: Delivered) => {
+    // Never a slash command: another agent only gets to prompt the model.
+    runTaskRef.current!(d.text, expandSkillCommand(d.text, cwd, reservedCommands()), d).catch((err) => {
+      settle(d, err instanceof Error ? err : new Error(String(err)))
+      if (turnRef.current?.delivered === d) endTurn(turnRef.current)
+    })
+  }
+
+  /** ctrl+c: the running turn and the queue are dropped; agents waiting on them hear so. */
+  const cancelDelivered = () => {
+    const turn = turnRef.current
+    if (turn?.delivered) settle(turn.delivered, new Error('Cancelled.'))
+    for (const d of dropDelivered()) settle(d, new Error('Cancelled.'))
+    if (turn) endTurn(turn)
+  }
+
+  // ── Foreign agents' permission requests ──────────────────────────────────
+  // An agent this chat started (agent_start) asks here, with or without a turn
+  // running. Only one card fits the screen: the turn's own goes first, these wait.
+  const asksRef = useRef<ForeignAsk[]>([])
+  const shownAskRef = useRef<ForeignAsk | null>(null)
+
+  const settleAsk = (a: ForeignAsk, allowed: boolean) => {
+    if (shownAskRef.current === a) shownAskRef.current = null
+    else asksRef.current = asksRef.current.filter((x) => x !== a)
+    a.resolve(allowed)
+  }
+
+  const showAsk = () => {
+    if (shownAskRef.current || s.current.confirmOpen) return
+    const a = asksRef.current.shift()
+    if (!a) return
+    shownAskRef.current = a
+    setConfirm({
+      toolCall: { tool: 'agent_permission', arguments: { agent: a.req.agent, title: a.req.title } },
+      reason: a.req.reason,
+      once: true,
+      answer: (allowed) => settleAsk(a, allowed),
+    })
+  }
+
+  /** The turn needs the card: a foreign request on it waits for the next free moment. */
+  const yieldAsk = () => {
+    const a = shownAskRef.current
+    if (!a) return
+    shownAskRef.current = null
+    asksRef.current.unshift(a)
+  }
+
+  const askForeign = (req: PermissionAsk) => new Promise<boolean>((resolve) => {
+    if (req.signal?.aborted) return resolve(false)
+    const a: ForeignAsk = { req, resolve }
+    asksRef.current.push(a)
+    req.signal?.addEventListener('abort', () => {
+      const shown = shownAskRef.current === a
+      settleAsk(a, false)
+      if (shown) setConfirm(null)
+    }, { once: true })
+    showAsk()
+  })
+
+  if (!hubRef.current) {
+    const events = new EventEmitter()
+    const target: PresenceTarget = {
+      get chatId() { return chatIdRef.current },
+      name: () => titleRef.current || basename(cwd),
+      cwd: () => cwd,
+      running: () => turnRef.current !== null,
+      waitingForPermission: () => permissionRef.current,
+      hops: () => turnRef.current?.delivered?.hops ?? 0,
+      lastAnswer: () => lastAnswerRef.current,
+      on: (event, fn) => { events.on(event, fn) },
+      deliver: (text, from, hops) => new Promise<string>((resolve, reject) => {
+        // Printed as it came, an escape sequence in it would reach your terminal.
+        const d: Delivered = { text: stripControl(text), from: stripControl(from), hops, resolve, reject, settled: false }
+        if (turnRef.current) taskQueueRef.current.push(d)
+        else startDelivered(d)
+      }),
+      ask: askForeign,
+    }
+    hubRef.current = { events, target }
+  }
+
+  useEffect(() => {
+    const presence = Presence.get()
+    const key = presence.add(hubRef.current!.target)
+    return () => presence.remove(key)
+  }, [])
+
+  // The permission prompt was answered (or closed).
+  const confirmOpen = s.current.confirmOpen
+  useEffect(() => {
+    if (!confirmOpen && permissionRef.current) {
+      permissionRef.current = false
+      emitState()
+    }
+    if (!confirmOpen) {
+      // A foreign card closed without an answer (the turn ended, ctrl+c): it comes back.
+      yieldAsk()
+      showAsk()
+    }
+  }, [confirmOpen])
+
+  /** Runs one prompt as an agent turn: yours, or one another agent delivered. */
+  const runTask = async (input: string, skillCmd: ReturnType<typeof expandSkillCommand>, delivered?: Delivered) => {
+    const { attachments, mode } = s.current
+    // Marked running at once: a delivery that comes while attachments load waits its turn.
+    const turn: Turn = { delivered: delivered ?? null, error: '' }
+    turnRef.current = turn
+    permissionRef.current = false
+    if (!titleRef.current) titleRef.current = titleFrom(input)
+    emitState()
+
+    const atPattern = /@([^\s]+)/g
+    const pendingAtts: Promise<Attachment | null>[] = []
+    let cleanInput = input
+    let m
+    // Another agent's @path stays text: it must not read your files without asking.
+    while (!delivered && (m = atPattern.exec(input)) !== null) {
+      pendingAtts.push(loadAttachment(m[1], cwd))
+      cleanInput = cleanInput.replace(m[0], `[${m[1]}]`)
+    }
+    // The model gets the skill; the transcript keeps what was typed.
+    const asked = skillCmd?.content ?? cleanInput
+    // Another agent's words reach the model labelled as such, never as yours.
+    const modelInput = delivered ? fromAgent(delivered.from, asked) : asked
+    const resolved = await Promise.all(pendingAtts)
+    const mentionAtts = resolved.filter(
+      (a): a is Attachment => a !== null,
+    )
+    // Files you attached go with your next prompt, not with another agent's.
+    const allAtts = delivered ? mentionAtts : [...attachments, ...mentionAtts]
+
+    setAgentStatus('thinking')
+    setCurrentTokens('')
+    setTokenCount(0)
+    // The whole task, from sending it to the answer.
+    agentStartTimeRef.current = Date.now()
+
+    const attLabel = allAtts.length
+      ? `  [${allAtts.map((a) => a.name).join(', ')}]`
+      : ''
+    if (delivered) {
+      addMsg({ type: 'text', content: `From ${delivered.from}: ${cleanInput}${attLabel}` })
+    } else {
+      addMsg({ type: 'text', content: `> ${cleanInput}${attLabel}` })
+      setAttachments([])
+    }
+
+    const agent = new AgentRuntime()
+    agentRef.current = agent
+
+    tokenBufRef.current = ''
+    tokenCntRef.current = 0
+    toolMsgsRef.current = []
+    streamInThinkingRef.current = false
+    if (tokenFlushRef.current) {
+      clearTimeout(tokenFlushRef.current)
+      tokenFlushRef.current = null
+    }
+
+    const flushTokens = () => {
+      tokenFlushRef.current = null
+      setCurrentTokens(tokenBufRef.current)
+      setTokenCount(tokenCntRef.current)
+    }
+
+    agent.on('thinking', () => {
+      setAgentStatus('thinking')
+      setCurrentTokens('')
+    })
+    agent.on('token', (token: string) => {
+      if (s.current.agentStatus !== 'running') setAgentStatus('running')
+      const wasEmpty = tokenBufRef.current === ''
+      tokenBufRef.current += token
+      tokenCntRef.current += token.length
+      if (wasEmpty) {
+        streamInThinkingRef.current = true
+      }
+      if (
+        streamInThinkingRef.current &&
+        (tokenBufRef.current.includes('</think>') ||
+          tokenBufRef.current.includes('</thinking>'))
+      ) {
+        streamInThinkingRef.current = false
+      }
+      if (wasEmpty) {
+        flushTokens()
+      } else if (!tokenFlushRef.current) {
+        tokenFlushRef.current = setTimeout(flushTokens, 150)
+      }
+    })
+    agent.on('tool_call', ({ toolCall }: { toolCall: ToolCall }) => {
+      const buf = tokenBufRef.current
+      if (buf) {
+        const { thinking } = parseThinking(buf)
+        if (thinking.trim()) {
+          addMsg({ type: 'thinking', content: thinking })
+        }
+      }
+      if (tokenFlushRef.current) {
+        clearTimeout(tokenFlushRef.current)
+        tokenFlushRef.current = null
+      }
+      tokenBufRef.current = ''
+      tokenCntRef.current = 0
+      setCurrentTokens('')
+      addMsg({ type: 'tool_call', content: toolCall.tool, toolCall })
+    })
+    agent.on(
+      'tool_result',
+      ({
+        toolCall,
+        result,
+      }: {
+        toolCall: ToolCall
+        result: ToolResult
+      }) => {
+        endLive()
+        const toolCallJson = JSON.stringify({
+          tool: toolCall.tool,
+          arguments: toolCall.arguments,
+        })
+        const toolOut = result.success
+          ? (result.output || '').slice(0, 3000)
+          : `error: ${result.error || 'unknown'}`
+        toolMsgsRef.current.push(
+          { role: 'assistant', content: toolCallJson },
+          {
+            role: 'user',
+            content: `Tool "${toolCall.tool}" result:\n${toolOut}`,
+          },
+        )
+        addMsg({
+          type: 'tool_result',
+          content: '',
+          toolCall,
+          toolResult: result,
+        })
+      },
+    )
+    agent.on(
+      'confirm_required',
+      ({
+        toolCall,
+        reason,
+        diffPreview,
+        dangerous,
+        once,
+      }: {
+        toolCall: ToolCall
+        reason: string
+        diffPreview?: DiffPreview
+        dangerous?: boolean
+        once?: boolean
+      }) => {
+        permissionRef.current = true
+        yieldAsk()
+        setConfirm({ toolCall, reason, diffPreview, dangerous, once })
+        emitState()
+      },
+    )
+    agent.on(
+      'debug_info',
+      ({
+        iteration,
+        tokens,
+        elapsed,
+        tool,
+        success,
+      }: {
+        iteration?: number
+        tokens?: number
+        elapsed?: number
+        tool?: string
+        success?: boolean
+      }) => {
+        const content = tool
+          ? `tool:${tool}  ${elapsed}ms  ${success ? '✓' : '✗'}`
+          : `iter:${iteration}  ${tokens != null ? tokens + ' tok' : '?tok'}  ${elapsed}ms`
+        addMsg({ type: 'debug', content })
+      },
+    )
+    agent.on('notice', (text: string) => {
+      addMsg({ type: 'thinking', content: text })
+    })
+    agent.on('usage', ({ contextTokens }: { contextTokens: number }) => {
+      setContextTokens(contextTokens)
+    })
+    agent.on('tool_output', ({ toolCall, chunk }: { toolCall: ToolCall; chunk: string }) => {
+      const [verb, target] = describeTool(toolCall.tool, toolCall.arguments)
+      pushLive(`${verb} ${target}`.trim(), chunk)
+    })
+    agent.on('injection', ({ message }: { message: string }) => {
+      // Already shown in the UI when inject() was called; just acknowledge
+    })
+    agent.on('error', (msg: string) => {
+      if (tokenFlushRef.current) {
+        clearTimeout(tokenFlushRef.current)
+        tokenFlushRef.current = null
+      }
+      tokenBufRef.current = ''
+      tokenCntRef.current = 0
+      setAgentStatus('error')
+      addMsg({ type: 'error', content: msg })
+      turn.error = msg
+    })
+    agent.on(
+      'done',
+      ({
+        response,
+        aborted,
+        tokenCount: actualTokenCount,
+        tokensPerSec,
+      }: {
+        response: string
+        aborted?: boolean
+        tokenCount?: number
+        tokensPerSec?: number
+      }) => {
+        endLive()
+        if (tokenFlushRef.current) {
+          clearTimeout(tokenFlushRef.current)
+          tokenFlushRef.current = null
+        }
+        const charCount = tokenCntRef.current
+        tokenBufRef.current = ''
+        tokenCntRef.current = 0
+        setCurrentTokens('')
+        setTokenCount(0)
+        setAgentStatus('idle')
+        setConfirm(null)
+        agentRef.current = null
+        if (!aborted && response) {
+          addMsg({
+            type: 'done',
+            content: response,
+            tokenCount: actualTokenCount || charCount || undefined,
+            tokensPerSec,
+            durationMs: agentStartTimeRef.current
+              ? Date.now() - agentStartTimeRef.current
+              : undefined,
+          })
+          setConvHistory((prev) =>
+            [
+              ...prev,
+              { role: 'user' as const, content: modelInput },
+              ...toolMsgsRef.current,
+              { role: 'assistant' as const, content: response },
+            ].slice(-60),
+          )
+        }
+        const failed = !response && !!turn.error
+        const answer = aborted || failed ? null : answerText(response)
+        // Only a turn that ended normally has an answer; after any other there is none to read.
+        lastAnswerRef.current = answer
+        if (turn.delivered) {
+          if (aborted) settle(turn.delivered, new Error('Cancelled.'))
+          else if (failed) settle(turn.delivered, new Error(turn.error))
+          else settle(turn.delivered, answer ?? '')
+        }
+        endTurn(turn)
+        // Also after a denied or timed-out permission (aborted); ctrl+c has emptied the queue already.
+        if (taskQueueRef.current.length > 0) {
+          const next = taskQueueRef.current.shift()!
+          setTimeout(() => (typeof next === 'string' ? handleSubmit(next) : startDelivered(next)), 50)
+        }
+      },
+    )
+    const { convHistory } = s.current
+    // Plan mode can only read. Asked to carry out the plan, switch to build
+    // mode instead of letting the agent go round in circles.
+    let runMode = mode
+    const isQuestion = /\?\s*$/.test(cleanInput)
+    // Only you lift plan mode; another agent's "go ahead" does not.
+    if (!delivered && mode === 'plan' && convHistory.length > 0 && !isQuestion && IMPLEMENT_INTENT.test(cleanInput)) {
+      runMode = 'build'
+      setMode('build')
+      cm.set({ debugMode: false })
+      addMsg({ type: 'done', content: 'Switched to build mode to carry out the plan. File changes still ask for your permission.' })
+    }
+    agent
+      .run(modelInput, cwd, allAtts, runMode, convHistory, chatIdRef.current, { delivered: !!delivered })
+      .catch((err: Error) => {
+        setAgentStatus('error')
+        addMsg({ type: 'error', content: String(err) })
+        agentRef.current = null
+        lastAnswerRef.current = null
+        if (turn.delivered) settle(turn.delivered, new Error(String(err)))
+        endTurn(turn)
+        // Nothing runs the queue after a crash: the agents waiting get their answer now.
+        for (const d of dropDelivered()) settle(d, new Error(String(err)))
+        if (s.current.messages.length > 3 && !crashCompactRef.current) {
+          crashCompactRef.current = true
+          addMsg({ type: 'text', content: '> [auto-compact after crash]' })
+          setTimeout(() => {
+            crashCompactRef.current = false
+            handleSubmit('/compact')
+          }, 400)
+        }
+      })
+  }
+  runTaskRef.current = runTask
+
   const handleSubmit = useCallback(
     async (rawInput: string) => {
-      const { agentStatus, isRunning, attachments, mode, messages } = s.current
+      const { agentStatus, isRunning, mode, messages } = s.current
 
       const input = rawInput.trim()
       if (!input) return
@@ -166,7 +631,7 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
         addMsg({
           type: 'done',
           content: newMode === 'debug'
-            ? 'Debug mode ON — full tool args, trust decisions, and raw errors are shown.'
+            ? 'Debug mode ON: full tool args, trust decisions, and raw errors are shown.'
             : 'Debug mode OFF',
         })
         cm.addHistory(input)
@@ -199,6 +664,9 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
         setAttachments([])
         setInfoScroll(0)
         setContextTokens(0)
+        chatIdRef.current = newChatId()
+        titleRef.current = ''
+        emitState()
         return
       }
 
@@ -254,15 +722,7 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
 
       // ── /review ───────────────────────────────────────────────────────────────
       if (input === '/review') {
-        setTimeout(
-          () =>
-            handleSubmit(
-              'Review the uncommitted changes in this project. Run `git diff` and `git diff --staged`, read the ' +
-                'changed files where the diff is not enough, and report bugs, risky changes and missing tests, ' +
-                'the most important first, each with file and line. Do not change any files.',
-            ),
-          10,
-        )
+        setTimeout(() => handleSubmit(REVIEW_PROMPT), 10)
         return
       }
 
@@ -329,6 +789,16 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
                 '  ~/.localcode/LOCALCODE.md  Instructions for every project',
               ],
         )
+        return
+      }
+
+      // ── /skills ───────────────────────────────────────────────────────────────
+      if (input === '/skills' || input.startsWith('/skills ')) {
+        const r = skillsCommand(input.slice(7), cwd)
+        if (r.ok) showInfo('skills', r.lines)
+        else addMsg({ type: 'error', content: r.lines.join('\n') })
+        cm.addHistory(input)
+        setHistory(cm.getHistory())
         return
       }
 
@@ -509,7 +979,7 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
               if (!val) {
                 addMsg({
                   type: 'error',
-                  content: 'Usage: /config temperature <0.0–1.0>',
+                  content: 'Usage: /config temperature <0.0 to 1.0>',
                 })
                 break
               }
@@ -537,6 +1007,7 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
         setMessages([])
         setConvHistory([])
         setInfoScroll(0)
+        chatIdRef.current = newChatId()
         return
       }
 
@@ -599,10 +1070,12 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
         const targetArg = input.slice(4).trim() || '.'
         setAgentStatus('thinking')
         setCurrentTokens('')
-        const { diagnostics, tool, error } = await lspCheck(
+        const { diagnostics, tool, error, skipped } = await lspCheck(
           cwd,
           targetArg === '.' ? undefined : targetArg,
         )
+        // When none ran, the error says why already.
+        const skippedLines = skipped && tool !== 'none' ? ['', `  ${skippedNote(skipped)}`] : []
         setAgentStatus('idle')
         setCurrentTokens('')
         if (error && diagnostics.length === 0) {
@@ -611,7 +1084,7 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
           addMsg({
             type: 'command',
             commandTitle: `lsp (${tool})`,
-            content: '  ✓ No issues found',
+            content: ['  ✓ No issues found', ...skippedLines].join('\n'),
           })
         } else {
           const errors = diagnostics.filter(
@@ -632,6 +1105,7 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
             ...(diagnostics.length > 40
               ? [`  … and ${diagnostics.length - 40} more`]
               : []),
+            ...skippedLines,
           ]
           addMsg({
             type: 'command',
@@ -704,7 +1178,7 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
       if (input === '/init') {
         const existing = projectInstructionsPath(cwd)
         if (existing) {
-          addMsg({ type: 'error', content: `${basename(existing)} already exists in this folder — edit it to change the project instructions.` })
+          addMsg({ type: 'error', content: `${basename(existing)} already exists in this folder. Edit it to change the project instructions.` })
         } else {
           const file = join(cwd, 'LOCALCODE.md')
           try {
@@ -713,7 +1187,7 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
               type: 'command',
               commandTitle: 'created LOCALCODE.md',
               content: [
-                '  Project instructions — sent to the model with every task.',
+                '  Project instructions: sent to the model with every task.',
                 '  Fill in commands, conventions and what to avoid; keep it short.',
                 '  Preferences for all projects go in ~/.localcode/LOCALCODE.md.',
               ].join('\n'),
@@ -732,7 +1206,7 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
         const all = input === '/undo all'
         const undone = all ? await checkpoints.undoTask() : await checkpoints.undoLast()
         if (undone.length === 0) {
-          addMsg({ type: 'error', content: 'Nothing to undo — no file changes recorded in this session.' })
+          addMsg({ type: 'error', content: 'Nothing to undo. No file changes recorded in this session.' })
         } else {
           addMsg({
             type: 'command',
@@ -936,7 +1410,7 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
                   ? '[active]  '
                   : '[inactive]'
               lines.push(
-                `  ${status} ${e.name}  v${e.version}  by ${e.author}  — ${e.description}`,
+                `  ${status} ${e.name}  v${e.version}  by ${e.author}: ${e.description}`,
               )
               if (e.tools.length > 0)
                 lines.push(`    tools    : ${e.tools.join(', ')}`)
@@ -1163,6 +1637,7 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
             '  /export [file]                 Save the conversation as Markdown',
             '  /init                          Create LOCALCODE.md (project instructions)',
             '  /rules                         Show the project instructions',
+            '  /skills                        List skills, /skills on|off <name>',
             '  /compact                       Summarize & compress conversation',
             '',
             '**Changes**',
@@ -1185,7 +1660,7 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
             '  /config provider lmstudio      Use LM Studio  (localhost:1234)',
             '  /config model <name>           Switch model',
             '  /config url <url>              Set base URL',
-            '  /config temperature <val>      Set temperature (0.0–1.0)',
+            '  /config temperature <val>      Set temperature (0.0 to 1.0)',
             '',
             '**System**',
             '  /lsp                           Run diagnostics (tsc/cargo/go vet/eslint)',
@@ -1240,7 +1715,7 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
           showInfo('doctor', [
             `  Node.js   : ✓ ${process.version}`,
             `  Platform  : ✓ ${process.platform}`,
-            `  ${provName.padEnd(9)}: ${healthy ? '✓ Reachable' : `✗ Not reachable — ${provHint}`}`,
+            `  ${provName.padEnd(9)}: ${healthy ? '✓ Reachable' : `✗ Not reachable: ${provHint}`}`,
             `  Provider  : ${cfg.llm.provider}`,
             `  Model     : ${cfg.llm.model}`,
             `  URL       : ${cfg.llm.baseURL || '(default)'}`,
@@ -1306,8 +1781,13 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
             break
           }
 
-          if (isRunning && agentRef.current) {
-            if (input.length < 120) {
+          // Expanded once; a skill command (also a queued one, which comes back
+          // through here) is a task of its own, never a mid-run note.
+          const skillCmd = expandSkillCommand(input, cwd, reservedCommands())
+
+          // turnRef: a delivered prompt still loading its files is a turn too.
+          if ((isRunning && agentRef.current) || turnRef.current) {
+            if (agentRef.current && !skillCmd && input.length < 120) {
               agentRef.current.inject(input)
               addMsg({ type: 'text', content: `> [btw] ${input}` })
             } else {
@@ -1321,7 +1801,8 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
           const isLocalPath =
             /^[A-Za-z]:[\\\/].{2,}/.test(strippedForPath) ||
             /^\/[^\s]{2,}/.test(strippedForPath)
-          if (isLocalPath) {
+          // A skill name wins: `/tmp` runs the skill tmp when there is one.
+          if (isLocalPath && !skillCmd) {
             const att = await loadAttachment(strippedForPath, cwd)
             if (att) {
               setAttachments((prev) => [...prev, att])
@@ -1329,270 +1810,18 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
             }
           }
 
-          // An unknown "/word" is a mistyped command, not a prompt for the model.
-          if (/^\/[\w-]+(\s|$)/.test(input)) {
+          // An unknown "/word" is a mistyped command, not a prompt for the model,
+          // unless it names a skill. A skill only the untrusted folder has gets the trust hint.
+          if (/^\/[\w-]+(\s|$)/.test(input) && !skillCmd) {
+            const word = input.split(/\s/)[0]
             addMsg({
               type: 'error',
-              content: `Unknown command: ${input.split(/\s/)[0]}  —  type /help for the list`,
+              content: untrustedSkillHint(word.slice(1), cwd) ?? `Unknown command: ${word}. Type /help for the list.`,
             })
             return
           }
 
-          const atPattern = /@([^\s]+)/g
-          const pendingAtts: Promise<Attachment | null>[] = []
-          let cleanInput = input
-          let m
-          while ((m = atPattern.exec(input)) !== null) {
-            pendingAtts.push(loadAttachment(m[1], cwd))
-            cleanInput = cleanInput.replace(m[0], `[${m[1]}]`)
-          }
-          const resolved = await Promise.all(pendingAtts)
-          const mentionAtts = resolved.filter(
-            (a): a is Attachment => a !== null,
-          )
-          const allAtts = [...attachments, ...mentionAtts]
-
-          setAgentStatus('thinking')
-          setCurrentTokens('')
-          setTokenCount(0)
-          // The whole task, from sending it to the answer.
-          agentStartTimeRef.current = Date.now()
-
-          const attLabel = allAtts.length
-            ? `  [${allAtts.map((a) => a.name).join(', ')}]`
-            : ''
-          addMsg({ type: 'text', content: `> ${cleanInput}${attLabel}` })
-          setAttachments([])
-
-          const agent = new AgentRuntime()
-          agentRef.current = agent
-
-          tokenBufRef.current = ''
-          tokenCntRef.current = 0
-          toolMsgsRef.current = []
-          streamInThinkingRef.current = false
-          if (tokenFlushRef.current) {
-            clearTimeout(tokenFlushRef.current)
-            tokenFlushRef.current = null
-          }
-
-          const flushTokens = () => {
-            tokenFlushRef.current = null
-            setCurrentTokens(tokenBufRef.current)
-            setTokenCount(tokenCntRef.current)
-          }
-
-          agent.on('thinking', () => {
-            setAgentStatus('thinking')
-            setCurrentTokens('')
-          })
-          agent.on('token', (token: string) => {
-            if (s.current.agentStatus !== 'running') setAgentStatus('running')
-            const wasEmpty = tokenBufRef.current === ''
-            tokenBufRef.current += token
-            tokenCntRef.current += token.length
-            if (wasEmpty) {
-              streamInThinkingRef.current = true
-            }
-            if (
-              streamInThinkingRef.current &&
-              (tokenBufRef.current.includes('</think>') ||
-                tokenBufRef.current.includes('</thinking>'))
-            ) {
-              streamInThinkingRef.current = false
-            }
-            if (wasEmpty) {
-              flushTokens()
-            } else if (!tokenFlushRef.current) {
-              tokenFlushRef.current = setTimeout(flushTokens, 150)
-            }
-          })
-          agent.on('tool_call', ({ toolCall }: { toolCall: ToolCall }) => {
-            const buf = tokenBufRef.current
-            if (buf) {
-              const { thinking } = parseThinking(buf)
-              if (thinking.trim()) {
-                addMsg({ type: 'thinking', content: thinking })
-              }
-            }
-            if (tokenFlushRef.current) {
-              clearTimeout(tokenFlushRef.current)
-              tokenFlushRef.current = null
-            }
-            tokenBufRef.current = ''
-            tokenCntRef.current = 0
-            setCurrentTokens('')
-            addMsg({ type: 'tool_call', content: toolCall.tool, toolCall })
-          })
-          agent.on(
-            'tool_result',
-            ({
-              toolCall,
-              result,
-            }: {
-              toolCall: ToolCall
-              result: ToolResult
-            }) => {
-              endLive()
-              const toolCallJson = JSON.stringify({
-                tool: toolCall.tool,
-                arguments: toolCall.arguments,
-              })
-              const toolOut = result.success
-                ? (result.output || '').slice(0, 3000)
-                : `error: ${result.error || 'unknown'}`
-              toolMsgsRef.current.push(
-                { role: 'assistant', content: toolCallJson },
-                {
-                  role: 'user',
-                  content: `Tool "${toolCall.tool}" result:\n${toolOut}`,
-                },
-              )
-              addMsg({
-                type: 'tool_result',
-                content: '',
-                toolCall,
-                toolResult: result,
-              })
-            },
-          )
-          agent.on(
-            'confirm_required',
-            ({
-              toolCall,
-              reason,
-              diffPreview,
-              dangerous,
-            }: {
-              toolCall: ToolCall
-              reason: string
-              diffPreview?: DiffPreview
-              dangerous?: boolean
-            }) => {
-              setConfirm({ toolCall, reason, diffPreview, dangerous })
-            },
-          )
-          agent.on(
-            'debug_info',
-            ({
-              iteration,
-              tokens,
-              elapsed,
-              tool,
-              success,
-            }: {
-              iteration?: number
-              tokens?: number
-              elapsed?: number
-              tool?: string
-              success?: boolean
-            }) => {
-              const content = tool
-                ? `tool:${tool}  ${elapsed}ms  ${success ? '✓' : '✗'}`
-                : `iter:${iteration}  ${tokens != null ? tokens + ' tok' : '?tok'}  ${elapsed}ms`
-              addMsg({ type: 'debug', content })
-            },
-          )
-          agent.on('notice', (text: string) => {
-            addMsg({ type: 'thinking', content: text })
-          })
-          agent.on('usage', ({ contextTokens }: { contextTokens: number }) => {
-            setContextTokens(contextTokens)
-          })
-          agent.on('tool_output', ({ toolCall, chunk }: { toolCall: ToolCall; chunk: string }) => {
-            const [verb, target] = describeTool(toolCall.tool, toolCall.arguments)
-            pushLive(`${verb} ${target}`.trim(), chunk)
-          })
-          agent.on('injection', ({ message }: { message: string }) => {
-            // Already shown in the UI when inject() was called; just acknowledge
-          })
-          agent.on('error', (msg: string) => {
-            if (tokenFlushRef.current) {
-              clearTimeout(tokenFlushRef.current)
-              tokenFlushRef.current = null
-            }
-            tokenBufRef.current = ''
-            tokenCntRef.current = 0
-            setAgentStatus('error')
-            addMsg({ type: 'error', content: msg })
-          })
-          agent.on(
-            'done',
-            ({
-              response,
-              aborted,
-              tokenCount: actualTokenCount,
-              tokensPerSec,
-            }: {
-              response: string
-              aborted?: boolean
-              tokenCount?: number
-              tokensPerSec?: number
-            }) => {
-              endLive()
-              if (tokenFlushRef.current) {
-                clearTimeout(tokenFlushRef.current)
-                tokenFlushRef.current = null
-              }
-              const charCount = tokenCntRef.current
-              tokenBufRef.current = ''
-              tokenCntRef.current = 0
-              setCurrentTokens('')
-              setTokenCount(0)
-              setAgentStatus('idle')
-              setConfirm(null)
-              agentRef.current = null
-              if (!aborted && response) {
-                addMsg({
-                  type: 'done',
-                  content: response,
-                  tokenCount: actualTokenCount || charCount || undefined,
-                  tokensPerSec,
-                  durationMs: agentStartTimeRef.current
-                    ? Date.now() - agentStartTimeRef.current
-                    : undefined,
-                })
-                setConvHistory((prev) =>
-                  [
-                    ...prev,
-                    { role: 'user' as const, content: cleanInput },
-                    ...toolMsgsRef.current,
-                    { role: 'assistant' as const, content: response },
-                  ].slice(-60),
-                )
-              }
-              if (!aborted && taskQueueRef.current.length > 0) {
-                const next = taskQueueRef.current.shift()!
-                setTimeout(() => handleSubmit(next), 50)
-              }
-            },
-          )
-          const { convHistory } = s.current
-          // Plan mode can only read. Asked to carry out the plan, switch to build
-          // mode instead of letting the agent go round in circles.
-          let runMode = mode
-          const isQuestion = /\?\s*$/.test(cleanInput)
-          if (mode === 'plan' && convHistory.length > 0 && !isQuestion && IMPLEMENT_INTENT.test(cleanInput)) {
-            runMode = 'build'
-            setMode('build')
-            cm.set({ debugMode: false })
-            addMsg({ type: 'done', content: 'Switched to build mode to carry out the plan — file changes still ask for your permission.' })
-          }
-          agent
-            .run(cleanInput, cwd, allAtts, runMode, convHistory)
-            .catch((err: Error) => {
-              setAgentStatus('error')
-              addMsg({ type: 'error', content: String(err) })
-              agentRef.current = null
-              if (s.current.messages.length > 3 && !crashCompactRef.current) {
-                crashCompactRef.current = true
-                addMsg({ type: 'text', content: '> [auto-compact after crash]' })
-                setTimeout(() => {
-                  crashCompactRef.current = false
-                  handleSubmit('/compact')
-                }, 400)
-              }
-            })
+          await runTask(input, skillCmd)
           break
         }
       }
@@ -1603,7 +1832,7 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
     [addMsg, cwd, exit],
   )
 
-  return { handleSubmit }
+  return { handleSubmit, cancelDelivered }
 }
 
 /**

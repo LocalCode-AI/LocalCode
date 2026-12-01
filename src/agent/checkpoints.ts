@@ -15,6 +15,8 @@ interface Change {
   /** File content before the change; null = the file did not exist. */
   before: Buffer | null
   task: number
+  /** Who made the change (a chat id); undefined for the TUI. */
+  owner?: string
 }
 
 export interface UndoneChange {
@@ -29,15 +31,17 @@ const MAX_FILE_BYTES = 5 * 1024 * 1024
 
 class Checkpoints {
   private changes: Change[] = []
-  private task = 0
+  private seq = 0
+  /** The current task of each owner; several chats may run at once. */
+  private tasks = new Map<string | undefined, number>()
 
   /** Start a new task — /undo all reverts back to here. */
-  beginTask(): void {
-    this.task++
+  beginTask(owner?: string): void {
+    this.tasks.set(owner, ++this.seq)
   }
 
   /** Call before modifying `path`. Directories and huge files are skipped. */
-  async record(path: string): Promise<void> {
+  async record(path: string, owner?: string): Promise<void> {
     let before: Buffer | null = null
     if (existsSync(path)) {
       try {
@@ -48,7 +52,7 @@ class Checkpoints {
         return
       }
     }
-    this.changes.push({ path, before, task: this.task })
+    this.changes.push({ path, before, task: this.tasks.get(owner) ?? 0, owner })
     if (this.changes.length > MAX_CHANGES) this.changes.shift()
   }
 
@@ -66,19 +70,34 @@ class Checkpoints {
     return { path: c.path, action: 'restored' }
   }
 
-  /** Revert the most recent change. */
-  async undoLast(): Promise<UndoneChange[]> {
-    const c = this.changes.pop()
-    return c ? [await this.revert(c)] : []
+  /** With an owner, only its changes count; without, every change does. */
+  private lastIndex(owner?: string): number {
+    for (let i = this.changes.length - 1; i >= 0; i--) {
+      if (owner === undefined || this.changes[i].owner === owner) return i
+    }
+    return -1
+  }
+
+  /** Revert the most recent change (of `owner`). */
+  async undoLast(owner?: string): Promise<UndoneChange[]> {
+    const i = this.lastIndex(owner)
+    if (i < 0) return []
+    const [c] = this.changes.splice(i, 1)
+    return [await this.revert(c)]
   }
 
   /** Revert every change of the most recent task that made changes, newest first. */
-  async undoTask(): Promise<UndoneChange[]> {
-    const last = this.changes[this.changes.length - 1]
-    if (!last) return []
+  async undoTask(owner?: string): Promise<UndoneChange[]> {
+    const i = this.lastIndex(owner)
+    if (i < 0) return []
+    const task = this.changes[i].task
     const done: UndoneChange[] = []
-    while (this.changes.length && this.changes[this.changes.length - 1].task === last.task) {
-      done.push(await this.revert(this.changes.pop()!))
+    for (let j = this.changes.length - 1; j >= 0; j--) {
+      const c = this.changes[j]
+      // Changes recorded before any beginTask share task 0, so check the owner too.
+      if (c.task !== task || (owner !== undefined && c.owner !== owner)) continue
+      this.changes.splice(j, 1)
+      done.push(await this.revert(c))
     }
     // A file touched twice is reported once, with its final state.
     const seen = new Set<string>()

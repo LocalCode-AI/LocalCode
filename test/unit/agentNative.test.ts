@@ -87,4 +87,26 @@ describe('agent loop with native tool calls', () => {
     srv.close()
     expect(readFileSync(join(dir, 'b.txt'), 'utf8')).toBe('repaired')
   })
+
+  it('abort kills the command a tool is running', async () => {
+    const command = 'node -e "console.log(process.pid);setInterval(()=>{},1000)"'
+    const srv = await fakeServer([call('c1', 'run_shell', JSON.stringify({ command }))])
+    const dir = mkdtempSync(join(tmpdir(), 'lc-native-'))
+    const cm = ConfigManager.getInstance()
+    cm.set({ llm: { provider: 'lmstudio', model: 'm', baseURL: srv.url, toolMode: 'native' } })
+    cm.trustPath(dir)
+    const agent = new AgentRuntime()
+    let out = ''
+    agent.on('tool_output', ({ chunk }: { chunk: string }) => { out += chunk })
+    const done = new Promise<any>((r) => agent.on('done', r))
+    const run = agent.run('run it', dir)
+    await vi.waitFor(() => expect(out).toMatch(/\d+/), { timeout: 8000 })
+    const pid = Number(out.match(/\d+/)![0])
+    expect(() => process.kill(pid, 0)).not.toThrow()
+    agent.abort()
+    expect((await done).aborted).toBe(true)
+    await run
+    srv.close()
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3000 })
+  }, 20000)
 })

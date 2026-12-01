@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/LocalCode-AI/LocalCode/releases/latest"><img src="https://img.shields.io/github/package-json/v/LocalCode-AI/LocalCode?color=5FA8FF&label=version" alt="Latest version" /></a>
-  <img src="https://img.shields.io/badge/Node.js-18%2B-5FA8FF" alt="Node.js 18+" />
+  <img src="https://img.shields.io/badge/Node.js-20%2B-5FA8FF" alt="Node.js 20+" />
   <img src="https://img.shields.io/badge/runs%20on-Ollama%20%7C%20LM%20Studio-5FA8FF" alt="Runs on Ollama or LM Studio" />
   <img src="https://img.shields.io/badge/license-MIT-5FA8FF" alt="MIT license" />
 </p>
@@ -32,7 +32,7 @@
 
 ## Install in 30 seconds
 
-You need [Node.js 18+](https://nodejs.org) and a model running in [Ollama](https://ollama.com) or [LM Studio](https://lmstudio.ai).
+You need [Node.js 20+](https://nodejs.org) and a model running in [Ollama](https://ollama.com) or [LM Studio](https://lmstudio.ai).
 
 ```bash
 npm install -g https://github.com/LocalCode-AI/LocalCode/releases/latest/download/localcode-agent.tgz
@@ -109,6 +109,20 @@ Drop a `LOCALCODE.md` into your repo (or run `/init`) and it goes along with eve
 - Run the tests with `npm test`.
 - Keep functions small; no classes.
 ```
+
+### Skills
+
+A skill is a folder with a `SKILL.md` in it: a name, one line on when to use it, and the instructions (the [Agent Skills](https://agentskills.io) format). The agent sees the list and loads a skill when a task calls for it, and `/skill-name <task>` runs one straight away. `/skills` lists them; `/skills off <name>` and `/skills on <name>` switch one.
+
+Your own skills go in `~/.localcode/skills` or `~/.agents/skills`. A project's `.localcode/skills` and `.agents/skills` count only in a folder you trust (`/trust .`).
+
+### Talk to your other agents
+
+Your LocalCode chats can message each other, and so can Claude Code, Codex and other agents on your computer. Ask *"ask the api chat which port it uses"*, or *"start claude in ../web"*, and the answer comes back into your chat. Messages never leave your computer. See [Other agents](#other-agents) for the commands and what other agents can and cannot do.
+
+### In the desktop app and your editor
+
+`localcode acp` runs LocalCode as an [Agent Client Protocol](https://agentclientprotocol.com) agent over stdio. The LocalCode desktop app runs on it, and editors that speak ACP, such as Zed, can use it too. The desktop app also has quick chats: no project folder, just questions, answers and web searches. A quick chat never touches your files.
 
 ### Everything one keystroke away
 
@@ -235,6 +249,8 @@ Type `/` to open the searchable command picker.
 | `/lsp install <name>` | Install one: `typescript`, `pylsp`, `gopls`, `rust-analyzer` |
 | `/lsp hover <file>:<line>:<col>` | Type, signature or docs for a symbol |
 | `/lsp def <file>:<line>:<col>` | Where a symbol is defined |
+| `/skills` | List skills; `/skills on <name>` and `/skills off <name>` switch one |
+| `/<skill-name> <task>` | Run a task with that skill |
 | `/trust <path>` | Trust a folder: auto-approve all write ops inside it |
 | `/trust` | List all trusted paths |
 | `/trust remove <path>` | Remove trust from a folder |
@@ -262,6 +278,10 @@ Every file write and shell command asks first:
 - **`n`**: deny and stop the task
 
 Dangerous operations (`rm -rf`, `sudo`, force-push, …) always ask, even in trusted folders. Manage trust with `/trust .`, `/trust <path>`, `/trust` (list) and `/trust remove <path>`.
+
+Running the project's tests asks too, because a test script is the project's own code. In a folder you have not trusted, `/lsp` and the agent's checks use only checkers installed outside the project, and skip the ones that would run project code (ESLint, cargo, Gradle, Maven, Bundler, dotnet). Hover and go-to-definition start rust-analyzer and pylsp only in a trusted folder, and use LocalCode's own TypeScript server rather than the project's.
+
+Trust is yours alone: a step that another agent asked for always asks you, with **allow** or **deny** only, even in a trusted folder.
 
 </details>
 
@@ -405,6 +425,34 @@ If the model server fails, LocalCode retries up to 3 times. If a tool fails, the
 
 </details>
 
+<details id="other-agents">
+<summary><b>Other agents</b></summary>
+
+Every LocalCode chat on your computer, in the terminal or the desktop app, registers with a small hub on your machine (a local socket, or a named pipe on Windows). Chats on it can list each other, send each other messages and read each other's answers. The agent can also start Claude Code, Codex, Gemini CLI or opencode for you; their permission requests come to you.
+
+Other agents use the same hub through the command line:
+
+```bash
+localcode agents list                               # who is there: id, name, state, folder
+localcode agents send api "Which port?" --wait --from claude-code
+localcode agents read api                           # the last answer
+localcode agents wait api                           # wait for the current turn to finish
+localcode agents install-skill                      # teach Claude Code, Codex and others these commands
+localcode agents start claude --cwd ../web          # start an agent and keep it on the hub
+```
+
+What another agent can and cannot do:
+
+- Its message shows up in your chat as coming from it, never from you.
+- Every step it asks for that changes a file, runs a command or messages someone else asks **you** first, even in a trusted folder, with allow or deny only.
+- A message is never an approval: it cannot answer your permission prompts.
+- `@path` in its message is not opened as an attachment.
+- Messages that bounce between agents stop after three hops.
+
+The hub is on by default. Turn **Talk to other agents** off in `/settings` and nothing connects to it.
+
+</details>
+
 <details>
 <summary><b>Discord status</b></summary>
 
@@ -424,6 +472,16 @@ npm run test:tui   # drives the real UI in a pseudo-terminal, no model server ne
 ```
 
 One feature or fix per pull request, please.
+
+## Star history
+
+<a href="https://www.star-history.com/?repos=LocalCode-AI%2FLocalCode&type=date&legend=top-left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=LocalCode-AI/LocalCode&type=date&legend=top-left&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=LocalCode-AI/LocalCode&type=date&legend=top-left" />
+    <img alt="Star history of LocalCode-AI/LocalCode" src="https://api.star-history.com/svg?repos=LocalCode-AI/LocalCode&type=date&legend=top-left" />
+  </picture>
+</a>
 
 ## License
 

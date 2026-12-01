@@ -1,24 +1,21 @@
-import React from 'react'
-import { render } from 'ink'
 import chalk from 'chalk'
 import { format } from 'util'
-import { createFullscreen, createMouseInput, attachPointer } from '../shared/screen'
-import { pointerClick, pointerMove, getPanes } from '../shared/mouse'
-import { setAnimations } from '../shared/anim'
-import { prefs } from '../shared/settings'
-import { App } from '../app'
-import { ConfigManager } from '../config/ConfigManager'
-import { discordPresence } from '../discord/DiscordPresence'
+import { access } from 'fs/promises'
 import { getAppVersion } from '../shared/version'
-import { loadPlugins } from '../plugins/loader.js'
-import { globalRegistry, globalCommandRegistry } from '../plugins/registry.js'
+import type { AcpServer } from '../acp/server'
 
+// Everything else loads on demand: `localcode acp` (the desktop app's agent)
+// must not pay for Ink, React and the TUI, and the TUI not for the ACP server.
 const args = process.argv.slice(2)
 const cwd = process.cwd()
 const appVersion = getAppVersion()
+// In ACP mode stdout carries the protocol, so the other flags do not apply.
+const acpMode = args[0] === 'acp'
+// `localcode agents ...` is a plain command line tool: no TUI either.
+const agentsMode = args[0] === 'agents'
 
 // ── Flags ──────────────────────────────────────────────────────────────────
-if (args.includes('--help') || args.includes('-h')) {
+if (!acpMode && !agentsMode && (args.includes('--help') || args.includes('-h'))) {
   process.stdout.write(`
 ${chalk.bold.blue('⚡ LocalCode')} ${chalk.gray(`v${appVersion}`)} ${chalk.gray('— Futuristic AI Developer Terminal')}
 
@@ -28,6 +25,8 @@ ${chalk.bold('Usage:')}
   ${chalk.blue('localcode')} --continue, -c         Pick up the last session in this folder
   ${chalk.blue('localcode')} --provider <p>         Override LLM provider
   ${chalk.blue('localcode')} --model <m>            Override model
+  ${chalk.blue('localcode')} acp                    Run as an ACP agent over stdio (desktop app, Zed)
+  ${chalk.blue('localcode')} agents <cmd>           Talk to LocalCode sessions: list, send, read, wait, install-skill, start
   ${chalk.blue('localcode')} --help                 Show this help
 
 ${chalk.bold('Examples:')}
@@ -43,10 +42,82 @@ ${chalk.bold('Config:')}  ~/.localcode/config.json
   process.exit(0)
 }
 
-if (args.includes('--version') || args.includes('-v')) {
+if (!acpMode && !agentsMode && (args.includes('--version') || args.includes('-v'))) {
   process.stdout.write(`${appVersion}\n`)
   process.exit(0)
 }
+
+// ── ACP mode ───────────────────────────────────────────────────────────────
+// stdout belongs to the protocol here: one JSON message per line, nothing else.
+// So no TUI, no Discord, and console output goes to stderr.
+if (acpMode) {
+  // Windows commits an 8 MB stack for each libuv threadpool thread (4 by
+  // default); the agent's file and DNS work is light, so 2 threads do. The pool
+  // reads the variable when it starts, so start it now and put it back: shell
+  // commands the agent runs keep their usual default.
+  if (process.platform === 'win32' && process.env.UV_THREADPOOL_SIZE === undefined) {
+    process.env.UV_THREADPOOL_SIZE = '2'
+    await access(process.execPath).catch(() => undefined)
+    delete process.env.UV_THREADPOOL_SIZE
+  }
+  const toStderr = (...parts: unknown[]) => { process.stderr.write(format(...parts) + '\n') }
+  console.log = toStderr
+  console.info = toStderr
+  console.debug = toStderr
+  console.warn = toStderr
+  const log = (what: string, err: unknown) => toStderr(`localcode acp: ${what}: ${err instanceof Error ? err.stack || err.message : String(err)}`)
+  const [{ startAcpServer }, { loadPlugins }, { globalRegistry, globalCommandRegistry }, { killAllChildren, setDetachChildren }] = await Promise.all([
+    import('../acp/server'),
+    import('../plugins/loader.js'),
+    import('../plugins/registry.js'),
+    import('../agent/tools/shell'),
+  ])
+  let server: AcpServer | null = null
+  // Save every chat before going: a turn cut short is still on disk.
+  const quit = (code: number) => {
+    try { server?.shutdown() } catch (err) { log('shutdown failed', err) }
+    killAllChildren()
+    process.exit(code)
+  }
+  process.on('unhandledRejection', (err) => log('unhandled rejection', err))
+  process.on('uncaughtException', (err) => { log('uncaught exception', err); quit(1) })
+  // Never fatal: a broken plugin must not take the agent down.
+  await loadPlugins(globalRegistry, globalCommandRegistry).catch((err) => log('plugin load failed', err))
+  setDetachChildren(true)
+  server = startAcpServer(process.stdin, process.stdout)
+  // The desktop app closes stdin to shut us down; exit even mid-turn, taking
+  // running shell commands along so no orphan is left behind.
+  server.peer.onClose(() => quit(0))
+  process.on('SIGTERM', () => quit(0))
+  process.on('SIGINT', () => quit(0))
+  process.on('SIGHUP', () => quit(0))
+  // Never fall through to the TUI; the process ends through onClose.
+  await new Promise<never>(() => undefined)
+}
+
+// ── Agents CLI ─────────────────────────────────────────────────────────────
+if (agentsMode) {
+  const { runAgentsCli } = await import('../hub/cli')
+  const code = await runAgentsCli(args.slice(1))
+  // Exit only once stdout and stderr are flushed: a long answer in a pipe must not be cut off.
+  process.stderr.write('', () => process.stdout.write('', () => process.exit(code)))
+  await new Promise<never>(() => undefined)
+}
+
+// ── TUI modules ────────────────────────────────────────────────────────────
+// One after another, in the order the static imports used to have: modules
+// with load-time side effects must not race each other.
+const { default: React } = await import('react')
+const { render } = await import('ink')
+const { createFullscreen, createMouseInput, attachPointer } = await import('../shared/screen')
+const { pointerClick, pointerMove, getPanes } = await import('../shared/mouse')
+const { setAnimations } = await import('../shared/anim')
+const { prefs } = await import('../shared/settings')
+const { App } = await import('../app')
+const { ConfigManager } = await import('../config/ConfigManager')
+const { discordPresence } = await import('../discord/DiscordPresence')
+const { loadPlugins } = await import('../plugins/loader.js')
+const { globalRegistry, globalCommandRegistry } = await import('../plugins/registry.js')
 
 // ── Parse --provider / --model flags ──────────────────────────────────────
 let remaining = [...args]
@@ -122,6 +193,8 @@ function crash(err: unknown): void {
 process.on('exit', restoreTerminal)
 process.on('SIGINT', () => { restoreTerminal(); discordPresence.destroy(); process.exit(0) })
 process.on('SIGTERM', () => { restoreTerminal(); discordPresence.destroy(); process.exit(0) })
+// A closed terminal: leave through 'exit', which also takes the agents started here along.
+process.on('SIGHUP', () => { restoreTerminal(); discordPresence.destroy(); process.exit(129) })
 process.on('uncaughtException', crash)
 process.on('unhandledRejection', crash)
 

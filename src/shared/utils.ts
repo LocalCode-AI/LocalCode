@@ -216,6 +216,15 @@ export function formatTokens(n: number): string {
 }
 
 /**
+ * Text from outside (another agent's message) made safe to print: C0 and C1
+ * control characters go, so escape sequences cannot reach the terminal. Line
+ * breaks and tabs stay.
+ */
+export function stripControl(s: string): string {
+  return s.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '')
+}
+
+/**
  * The answer as the user reads it: no reasoning, no tool-call JSON, no
  * "DONE:" marker. What /copy and /export take.
  */

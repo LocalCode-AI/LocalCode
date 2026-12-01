@@ -19,14 +19,14 @@
  */
 import { readdir, readFile, mkdir } from 'fs/promises'
 import { join } from 'path'
-import * as os from 'os'
+import { localcodeHome } from '../shared/home.js'
 import { createRequire } from 'module'
 import { validateManifest } from './validator.js'
 import { ConfigManager } from '../config/ConfigManager.js'
 import type { ToolRegistry, CommandRegistry } from './registry.js'
 import type { ToolDefinition, PluginCommand, PluginManifest, PluginLoadResult } from '../types/plugin.js'
 
-export const PLUGIN_DIR = join(os.homedir(), '.localcode', 'plugins')
+export const PLUGIN_DIR = join(localcodeHome(), 'plugins')
 
 const _require = createRequire(import.meta.url)
 

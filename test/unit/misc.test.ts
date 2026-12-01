@@ -1,9 +1,10 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import { mkdtempSync, writeFileSync, readFileSync, existsSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { wrapText, getItemWindow, fuzzyScore, formatTokens } from '../../src/shared/utils'
+import { wrapText, getItemWindow, fuzzyScore, formatTokens, stripControl } from '../../src/shared/utils'
 import { highlight } from '../../src/shared/highlight'
+import { CARD_GUARD_MS, cardKey, keyRepeat } from '../../src/shared/keymap'
 import { checkpoints } from '../../src/agent/checkpoints'
 
 describe('utils', () => {
@@ -29,6 +30,39 @@ describe('utils', () => {
   it('formatTokens', () => {
     expect(formatTokens(950)).toBe('950')
     expect(formatTokens(12345)).toBe('12.3k')
+  })
+})
+
+describe('stripControl', () => {
+  it('keeps line breaks and tabs, drops escape sequences and other control characters', () => {
+    expect(stripControl('a\x1b[2J\x1b]52;c;eA==\x07b\r\nc\td\u009be\u0000')).toBe('a[2J]52;c;eA==b\nc\tde')
+  })
+})
+
+describe('permission card keys', () => {
+  it('go to the prompt just after the card opens, answer after that, and a held key answers nothing', () => {
+    expect(cardKey(1000, 1000, false)).toBe('prompt')
+    expect(cardKey(1000 + CARD_GUARD_MS - 1, 1000, false)).toBe('prompt')
+    expect(cardKey(1000 + CARD_GUARD_MS, 1000, false)).toBe('answer')
+    expect(cardKey(1000 + CARD_GUARD_MS, 1000, true)).toBe('ignore')
+    // A terminal repeats a held key every 30 to 50 ms; people do not type the same key that fast.
+    expect(keyRepeat({ ch: 'y', at: 1000 }, 'y', 1035)).toBe(true)
+    expect(keyRepeat({ ch: 'y', at: 1000 }, 'y', 1200)).toBe(false)
+    expect(keyRepeat({ ch: 'n', at: 1000 }, 'y', 1035)).toBe(false)
+    expect(keyRepeat({ ch: '', at: 1000 }, '', 1001)).toBe(false)
+  })
+
+  it('wait as long as LOCALCODE_CARD_GUARD_MS says, when it is set to a number', async () => {
+    const guard = async (v?: string) => {
+      vi.resetModules()
+      if (v === undefined) vi.stubEnv('LOCALCODE_CARD_GUARD_MS', undefined as unknown as string)
+      else vi.stubEnv('LOCALCODE_CARD_GUARD_MS', v)
+      try { return (await import('../../src/shared/keymap')).CARD_GUARD_MS } finally { vi.unstubAllEnvs() }
+    }
+    expect(await guard()).toBe(400)
+    expect(await guard('3000')).toBe(3000)
+    expect(await guard('')).toBe(400)
+    expect(await guard('soon')).toBe(400)
   })
 })
 

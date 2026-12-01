@@ -42,6 +42,34 @@ export function resolveUiMode(f: UiModeFlags): UiMode {
   return 'chat'
 }
 
+/**
+ * A permission card can open while you type (another agent's message started
+ * the turn). For this long after it opens, keys still go to the prompt, so the
+ * "t" in "the" never trusts a folder. LOCALCODE_CARD_GUARD_MS, read only when
+ * set, lengthens it (the TUI tests, so a slow machine cannot outrun it).
+ */
+export const CARD_GUARD_MS = guardFromEnv(process.env.LOCALCODE_CARD_GUARD_MS) ?? 400
+
+function guardFromEnv(v: string | undefined): number | undefined {
+  if (v === undefined || v.trim() === '') return undefined
+  const n = Number(v)
+  // Only ever longer: a small value set by accident must not weaken the guard.
+  return Number.isFinite(n) && n >= 400 ? n : undefined
+}
+/** The same key again this soon is the terminal repeating a held key, not a press. */
+export const KEY_REPEAT_MS = 80
+
+/** Whether `ch` at `now` is the terminal repeating the `last` key. */
+export function keyRepeat(last: { ch: string; at: number }, ch: string, now: number): boolean {
+  return ch !== '' && ch === last.ch && now - last.at < KEY_REPEAT_MS
+}
+
+/** What a key does on an open card: answer it, edit the prompt (the card just opened), or nothing (a held key). */
+export function cardKey(now: number, openedAt: number, repeat: boolean): 'answer' | 'prompt' | 'ignore' {
+  if (now - openedAt < CARD_GUARD_MS) return 'prompt'
+  return repeat ? 'ignore' : 'answer'
+}
+
 export interface Hint {
   keys: string
   label: string

@@ -1,0 +1,806 @@
+// `localcode acp`: an Agent Client Protocol v1 agent on stdin/stdout. Each ACP
+// session is a ChatSession; its events become `session/update` notifications
+// and its permission prompts `session/request_permission` requests. The
+// `_localcode/*` methods give the desktop app what the TUI has: chats,
+// settings, models, undo, file completion and the update check.
+
+import { existsSync } from 'fs'
+import { basename, isAbsolute, resolve } from 'path'
+import { fileURLToPath } from 'url'
+import { checkpoints } from '../agent/checkpoints'
+import { ConfigManager } from '../config/ConfigManager'
+import { ChatSession, OUTPUT_TAIL, type ChatSessionOptions } from '../core/ChatSession'
+import { deleteChat, listChats, loadChat, renameChat, type ChatKind } from '../core/chatStore'
+import type { ChatEvent, ChatMode, DiffInfo, ErrorCode, PermissionChoice, StopReason } from '../core/events'
+import { Presence, sessionTarget } from '../hub/presence'
+import { HUB_ERROR } from '../hub/types'
+import { LLMRouter } from '../llm/LLMRouter'
+import { listCwdFiles, loadAttachment } from '../shared/attachments'
+import { SETTINGS } from '../shared/settings'
+import type { AppConfig, Attachment, LLMConfig } from '../shared/types'
+import { checkForUpdate } from '../shared/updateChecker'
+import { fuzzyScore } from '../shared/utils'
+import { getAppVersion } from '../shared/version'
+import { reservedCommands, enabledSkills, discoverSkills, readSkill, isEditableSkill, saveSkill, deleteSkill } from '../skills/skills'
+import { CHAT_REFUSAL } from '../agent/AgentRuntime'
+import { ACP_COMMANDS, parseSlashCommand, runSlashCommand } from './commands'
+import { RPC, RpcPeer } from './rpc'
+import { acpToolKind, acpToolTitle } from './toolKinds'
+
+export interface AcpServerOptions {
+  createSession?: (o: ChatSessionOptions) => ChatSession
+  /** Where the chats meet other agents; default: the process-wide one. */
+  presence?: Presence
+}
+
+export interface AcpServer {
+  peer: RpcPeer
+  /** Stop every turn and save every chat; safe to call more than once. */
+  shutdown(): void
+}
+
+/** ACP's "resource not found". */
+const NOT_FOUND = -32002
+const OUTPUT_THROTTLE_MS = 100
+const COMPLETE_LIMIT = 50
+
+const MODES: Array<{ id: ChatMode; name: string }> = [
+  { id: 'build', name: 'Build' },
+  { id: 'plan', name: 'Plan' },
+  { id: 'debug', name: 'Debug' },
+]
+
+const PERMISSION_OPTIONS = [
+  { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+  { optionId: 'always', name: 'Always in this folder', kind: 'allow_always' },
+  { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
+]
+
+type Update = { sessionUpdate: string; [key: string]: unknown }
+  | { sessionUpdate: 'notice'; severity: 'info' | 'error'; title: string; code?: ErrorCode }
+
+/** Enabled skills as slash commands for the client's menu; built-ins and plugin commands keep their names. `cwd` null: the user's only. */
+function skillCommands(cwd: string | null) {
+  const reserved = reservedCommands()
+  return enabledSkills(cwd)
+    .filter((s) => !reserved.has(s.name))
+    .map((s) => ({ name: s.name, description: s.description.slice(0, 100), input: { hint: 'what to do with it' } }))
+}
+
+const fail = (code: number, message: string) => ({ code, message })
+const badParams = (message: string) => fail(RPC.INVALID_PARAMS, message)
+const textBlock = (text: string) => ({ type: 'text', text })
+const isMode = (m: unknown): m is ChatMode => MODES.some((x) => x.id === m)
+const isChoice = (c: unknown): c is PermissionChoice => c === 'allow' || c === 'always' || c === 'deny'
+
+const tail = (s: string) => s.slice(-OUTPUT_TAIL)
+
+/** ACP wants absolute paths, and no old text for a file that is new. */
+function diffContent(d: DiffInfo, cwd: string) {
+  return { type: 'diff', path: resolve(cwd, d.path), oldText: d.isNew ? null : d.oldText, newText: d.newText }
+}
+
+/**
+ * write_file to a file that does not exist yet has no preview: its content is
+ * the diff. An existing file without one (it could not be read) shows none,
+ * rather than passing for a new file.
+ */
+function permissionDiff(e: Extract<ChatEvent, { kind: 'permission' }>, cwd: string): DiffInfo | undefined {
+  if (e.diff) return e.diff
+  if (!cwd || e.tool !== 'write_file' || typeof e.args.path !== 'string' || !e.args.path) return undefined
+  if (existsSync(resolve(cwd, e.args.path))) return undefined
+  return { path: e.args.path, oldText: '', newText: String(e.args.content ?? ''), isNew: true }
+}
+
+interface ToolState { output: string; lastSent: number; timer: ReturnType<typeof setTimeout> | null }
+
+interface MapperContext {
+  sessionId: string
+  cwd(): string
+  /** Live events ask for permission and throttle output; a replay only redraws. */
+  live: boolean
+  send(update: Update): void
+  notices(): boolean
+  usageSize(): number | Promise<number>
+  ask(e: Extract<ChatEvent, { kind: 'permission' }>): void
+  /** A turn another agent started begins or ends: the client sent no session/prompt for it. */
+  turn(state: 'start' | 'end'): void
+}
+
+/** Turns one session's ChatEvents into ACP session updates. */
+class UpdateMapper {
+  /** Tool calls the client has seen and that have not finished yet. */
+  private tools = new Map<string, ToolState>()
+  /** Foreign agents' permission cards a replay showed and no answer closed. */
+  private asks = new Set<string>()
+  /** A live turn that a delivered prompt started is running. */
+  private delivered = false
+
+  constructor(private readonly ctx: MapperContext) {}
+
+  push(e: ChatEvent): void {
+    const { ctx } = this
+    switch (e.kind) {
+      case 'user':
+        // A delivered prompt starts a turn the client did not ask for: say so before its message.
+        if (ctx.live && e.from !== undefined && !this.delivered) {
+          this.delivered = true
+          ctx.turn('start')
+        }
+        // A live prompt is already on the client's screen; only other senders' are news.
+        if (!ctx.live || e.from !== undefined) {
+          ctx.send({
+            sessionUpdate: 'user_message_chunk', content: textBlock(e.text),
+            ...(e.from !== undefined ? { _meta: { localcode: { from: e.from } } } : {}),
+          })
+        }
+        return
+      case 'text': return ctx.send({ sessionUpdate: 'agent_message_chunk', content: textBlock(e.delta) })
+      case 'thought': return ctx.send({ sessionUpdate: 'agent_thought_chunk', content: textBlock(e.delta) })
+      case 'error':
+        if (ctx.notices()) {
+          const title = e.message.split(/\r?\n/).find((l) => l.trim())?.trim() ?? 'Error'
+          return ctx.send({ sessionUpdate: 'notice', severity: 'error', title, ...(e.code ? { code: e.code } : {}) })
+        }
+        return ctx.send({ sessionUpdate: 'agent_message_chunk', content: textBlock(`Error: ${e.message}`) })
+      case 'mode': return ctx.send({ sessionUpdate: 'current_mode_update', currentModeId: e.mode })
+      case 'notice':
+        return ctx.send(ctx.notices()
+          ? { sessionUpdate: 'notice', severity: 'info', title: e.text }
+          : { sessionUpdate: 'agent_thought_chunk', content: textBlock(e.text) })
+      case 'usage': {
+        const size = ctx.usageSize()
+        const send = (s: number) => ctx.send({ sessionUpdate: 'usage_update', used: e.contextTokens, size: s })
+        if (typeof size === 'number') send(size)
+        else void size.then(send)
+        return
+      }
+      case 'permission': {
+        // A foreign request is answered outside the turn: the turn's end must not fail it.
+        if (e.from === undefined) this.tools.set(e.id, this.newTool())
+        else if (!ctx.live) this.asks.add(e.id)
+        const diff = permissionDiff(e, ctx.cwd())
+        ctx.send({
+          ...this.callFields(e.id, e.tool, e.args), status: 'pending',
+          ...(diff ? { content: [diffContent(diff, ctx.cwd())] } : {}),
+          _meta: { localcode: { dangerous: e.dangerous, reason: e.reason, ...(e.from !== undefined ? { from: e.from } : {}) } },
+        })
+        if (ctx.live) ctx.ask(e)
+        return
+      }
+      case 'tool_call':
+        if (this.tools.has(e.id)) {
+          // Announced by its permission prompt already.
+          ctx.send({ sessionUpdate: 'tool_call_update', toolCallId: e.id, status: 'in_progress' })
+        } else {
+          this.tools.set(e.id, this.newTool())
+          ctx.send({ ...this.callFields(e.id, e.tool, e.args), status: 'in_progress' })
+        }
+        return
+      case 'tool_output': {
+        let t = this.tools.get(e.id)
+        if (!t) this.tools.set(e.id, (t = this.newTool()))
+        t.output = tail(t.output + e.chunk)
+        if (t.timer) return
+        const wait = ctx.live ? OUTPUT_THROTTLE_MS - (Date.now() - t.lastSent) : 0
+        if (wait <= 0) this.sendOutput(e.id, t)
+        else t.timer = setTimeout(() => this.sendOutput(e.id, t!), wait)
+        return
+      }
+      case 'tool_result': {
+        this.stopTool(e.id)
+        this.asks.delete(e.id)
+        const text = tail(e.success ? e.output : (e.error || e.output))
+        ctx.send({
+          sessionUpdate: 'tool_call_update', toolCallId: e.id, status: e.success ? 'completed' : 'failed',
+          content: e.diff ? [diffContent(e.diff, ctx.cwd())] : [{ type: 'content', content: textBlock(text) }],
+          rawOutput: e.success ? { output: tail(e.output) } : { error: tail(e.error ?? e.output) },
+        })
+        return
+      }
+      case 'done':
+        // Calls the turn left open (denied, cancelled) will never finish.
+        this.failOpen()
+        if (this.delivered) {
+          this.delivered = false
+          ctx.turn('end')
+        }
+        return
+    }
+  }
+
+  /** Mark the calls that never finished as failed. */
+  failOpen(): void {
+    for (const id of [...this.tools.keys()]) {
+      this.stopTool(id)
+      this.ctx.send({ sessionUpdate: 'tool_call_update', toolCallId: id, status: 'failed' })
+    }
+  }
+
+  /**
+   * A replay never shows a foreign request as waiting: its answer can only come
+   * through the request that asked it, so the card is closed as not allowed.
+   */
+  closeAsks(): void {
+    for (const id of this.asks) this.ctx.send({ sessionUpdate: 'tool_call_update', toolCallId: id, status: 'failed' })
+    this.asks.clear()
+  }
+
+  dispose(): void {
+    for (const id of [...this.tools.keys()]) this.stopTool(id)
+  }
+
+  private newTool(): ToolState {
+    return { output: '', lastSent: 0, timer: null }
+  }
+
+  private callFields(id: string, tool: string, args: Record<string, unknown>): Update {
+    // A chat has no folder ('' here): its calls name no location.
+    const cwd = this.ctx.cwd()
+    return {
+      sessionUpdate: 'tool_call', toolCallId: id, title: acpToolTitle(tool, args, cwd || undefined), kind: acpToolKind(tool), rawInput: args,
+      ...(cwd && typeof args.path === 'string' && args.path ? { locations: [{ path: resolve(cwd, args.path) }] } : {}),
+    }
+  }
+
+  private sendOutput(id: string, t: ToolState): void {
+    t.timer = null
+    t.lastSent = Date.now()
+    this.ctx.send({ sessionUpdate: 'tool_call_update', toolCallId: id, content: [{ type: 'content', content: textBlock(t.output) }] })
+  }
+
+  private stopTool(id: string): void {
+    const t = this.tools.get(id)
+    if (t?.timer) clearTimeout(t.timer)
+    this.tools.delete(id)
+  }
+}
+
+interface Live {
+  session: ChatSession
+  mapper: UpdateMapper
+  /** Its key in Presence: the chat is on the hub while it is loaded. */
+  presenceKey: string
+  /** A running /compact, so session/cancel can stop it. */
+  command: AbortController | null
+  commandsSent: boolean
+  /** The command list last sent, to tell whether the skills changed since. */
+  commandsSig: string
+  /** Counts session/cancel, so a prompt still loading its attachments sees one. */
+  cancels: number
+}
+
+function settingsView(cfg: AppConfig) {
+  return {
+    groups: [...new Set(SETTINGS.map((d) => d.group))],
+    settings: SETTINGS.map((d) => ({
+      id: d.id, group: d.group, label: d.label, hint: d.hint, kind: d.kind, value: d.show(cfg),
+      ...(d.id === 'trusted' ? { list: [...(cfg.trustedPaths ?? [])] } : {}),
+      ...(d.on ? { on: d.on(cfg) } : {}),
+      ...(d.choices ? { choices: [...d.choices] } : {}),
+      ...(d.step !== undefined ? { step: d.step } : {}),
+      ...(d.min !== undefined ? { min: d.min } : {}),
+      ...(d.max !== undefined ? { max: d.max } : {}),
+      ...(d.raw ? { raw: d.raw(cfg) } : {}),
+    })),
+  }
+}
+
+/** The value a setting accepts, or a thrown INVALID_PARAMS. */
+function settingValue(id: string, value: unknown): string | number | boolean {
+  const def = SETTINGS.find((d) => d.id === id)!
+  switch (def.kind) {
+    case 'toggle':
+      if (typeof value !== 'boolean') throw badParams(`${id} takes true or false`)
+      return value
+    case 'choice':
+      if (typeof value !== 'string' || !def.choices?.includes(value)) throw badParams(`${id} takes one of: ${(def.choices ?? []).join(', ')}`)
+      return value
+    case 'number': {
+      const n = typeof value === 'number' ? value : typeof value === 'string' && value.trim() ? Number(value) : NaN
+      if (!Number.isFinite(n)) throw badParams(`${id} takes a number`)
+      return Math.min(def.max ?? Infinity, Math.max(def.min ?? -Infinity, n))
+    }
+    default:
+      if (typeof value !== 'string') throw badParams(`${id} takes text`)
+      return value
+  }
+}
+
+async function modelList() {
+  const llm = ConfigManager.getInstance().get().llm
+  const provider = llm.provider === 'ollama' ? LLMRouter.getOllamaProvider() : LLMRouter.getLMStudioProvider()
+  return { provider: llm.provider, current: llm.model, models: await provider.listModels(llm.baseURL) }
+}
+
+function absoluteCwd(p: any): string {
+  if (typeof p?.cwd !== 'string' || !isAbsolute(p.cwd)) throw badParams('cwd must be an absolute path')
+  return p.cwd
+}
+
+/** session/new's `_meta.localcode.kind`: a code chat unless it asks for a chat. */
+function sessionKind(p: any): ChatKind {
+  const kind = p?._meta?.localcode?.kind
+  if (kind === undefined || kind === 'code' || kind === 'chat') return kind ?? 'code'
+  throw badParams('kind is code or chat')
+}
+
+/** A chat's only command; the others work on a project. */
+const CHAT_COMMANDS = ACP_COMMANDS.filter((c) => c.name === 'compact')
+
+/** The command menu of a session: a chat gets compact and the user's skills. */
+function commandsFor(session: ChatSession) {
+  return session.kind === 'chat'
+    ? [...CHAT_COMMANDS, ...skillCommands(null)]
+    : [...ACP_COMMANDS, ...skillCommands(session.cwd)]
+}
+
+// Completion looks deeper than the TUI's @ picker; a cached walk keeps typing fast.
+const COMPLETE_DEPTH = 6
+const COMPLETE_ENTRIES = 5000
+const COMPLETE_CACHE_MS = 10_000
+const completionCache = new Map<string, { at: number; files: Promise<string[]> }>()
+
+function completionFiles(cwd: string): Promise<string[]> {
+  const hit = completionCache.get(cwd)
+  if (hit && Date.now() - hit.at < COMPLETE_CACHE_MS) return hit.files
+  const files = listCwdFiles(cwd, COMPLETE_DEPTH, COMPLETE_ENTRIES).then((f) => f.slice(0, COMPLETE_ENTRIES))
+  completionCache.set(cwd, { at: Date.now(), files })
+  return files
+}
+
+/** A file:// URI as a path; null when it is not a valid one. */
+function filePath(uri: string): string | null {
+  try { return fileURLToPath(uri) } catch { return null }
+}
+
+/** The path a block names, for its attachment's name: a bad URI keeps its text. */
+const pathOf = (uri: string) => (uri.startsWith('file://') ? filePath(uri) ?? uri : uri)
+
+interface PromptInput { text: string; attachments: Attachment[]; skipped: string[] }
+
+async function promptInput(blocks: unknown, cwd: string): Promise<PromptInput> {
+  if (!Array.isArray(blocks)) throw badParams('prompt must be an array of content blocks')
+  const texts: string[] = []
+  const attachments: Attachment[] = []
+  const skipped: string[] = []
+  for (const b of blocks) {
+    if (!b || typeof b !== 'object') continue
+    if (b.type === 'text' && typeof b.text === 'string') texts.push(b.text)
+    else if (b.type === 'resource_link' && typeof b.uri === 'string' && b.uri.startsWith('file://')) {
+      const p = filePath(b.uri)
+      if (!p) { skipped.push(`Skipped ${b.name || b.uri}: not a valid file URI.`); continue }
+      const a = await loadAttachment(p, cwd).catch(() => null)
+      if (a) attachments.push(a)
+    } else if (b.type === 'resource' && b.resource && typeof b.resource === 'object') {
+      const res = b.resource
+      const p = pathOf(String(res.uri ?? ''))
+      const name = basename(p) || 'file'
+      if (typeof res.text === 'string') {
+        attachments.push({ path: p, name, type: 'file', data: res.text })
+      } else if (typeof res.blob === 'string') {
+        // Images go to the model as images; it cannot read other binary files.
+        if (typeof res.mimeType === 'string' && res.mimeType.startsWith('image/')) {
+          attachments.push({ path: p, name, type: 'image', data: res.blob, mimeType: res.mimeType })
+        } else {
+          skipped.push(`Skipped ${name}: binary files cannot be attached.`)
+        }
+      }
+    } else if (b.type === 'image' && typeof b.data === 'string') {
+      const p = typeof b.uri === 'string' ? pathOf(b.uri) : ''
+      attachments.push({ path: p, name: (p && basename(p)) || 'image', type: 'image', data: b.data, mimeType: b.mimeType })
+    }
+  }
+  return { text: texts.join('\n'), attachments, skipped }
+}
+
+export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.WritableStream, opts: AcpServerOptions = {}): AcpServer {
+  const peer = new RpcPeer(input, output)
+  const createSession = opts.createSession ?? ((o: ChatSessionOptions) => new ChatSession(o))
+  const sessions = new Map<string, Live>()
+  const presence = opts.presence ?? Presence.get()
+  let clientCapabilities: any = {}
+  const cm = () => ConfigManager.getInstance()
+
+  // Context windows by model: asked once, 0 when the server will not say.
+  const sizes = new Map<string, number>()
+  const sizeAsks = new Map<string, Promise<number>>()
+  const contextSize = (llm: LLMConfig): number | Promise<number> => {
+    const key = `${llm.provider}|${llm.baseURL ?? ''}|${llm.model}`
+    const known = sizes.get(key)
+    if (known !== undefined) return known
+    let ask = sizeAsks.get(key)
+    if (!ask) {
+      ask = LLMRouter.contextLength(llm).then((n) => n ?? 0, () => 0).then((n) => (sizes.set(key, n), n))
+      sizeAsks.set(key, ask)
+    }
+    return ask
+  }
+
+  const update = (sessionId: string, u: Update) => peer.notify('session/update', { sessionId, update: u })
+
+  const mapper = (session: ChatSession, live: boolean) => new UpdateMapper({
+    sessionId: session.id,
+    // A chat's scratch folder is never shown to the client.
+    cwd: () => (session.kind === 'chat' ? '' : session.cwd),
+    live,
+    send: (u) => update(session.id, u),
+    turn: (state) => peer.notify('_localcode/turn', { sessionId: session.id, state }),
+    notices: () => !!clientCapabilities?.session?.notices,
+    usageSize: () => contextSize(LLMRouter.forMode(cm().get().llm, session.mode)),
+    ask: (e) => {
+      peer.request<any>('session/request_permission', {
+        sessionId: session.id,
+        toolCall: { toolCallId: e.id },
+        options: e.once ? PERMISSION_OPTIONS.filter((o) => o.optionId !== 'always') : PERMISSION_OPTIONS,
+      }).then(
+        (r) => {
+          const o = r?.outcome
+          session.answerPermission(e.id, o?.outcome === 'selected' && isChoice(o.optionId) ? o.optionId : 'deny')
+        },
+        () => session.answerPermission(e.id, 'deny'),
+      )
+    },
+  })
+
+  const open = (session: ChatSession): Live => {
+    const live: Live = { session, mapper: mapper(session, true), presenceKey: '', command: null, commandsSent: false, commandsSig: '', cancels: 0 }
+    session.on('event', (e: ChatEvent) => live.mapper.push(e))
+    live.presenceKey = presence.add(sessionTarget(session))
+    sessions.set(session.id, live)
+    return live
+  }
+
+  const need = (sessionId: unknown): Live => {
+    const live = typeof sessionId === 'string' ? sessions.get(sessionId) : undefined
+    if (!live) throw fail(NOT_FOUND, `Session not found: ${String(sessionId)}`)
+    return live
+  }
+
+  const sendCommands = (live: Live, availableCommands = commandsFor(live.session)) => {
+    live.commandsSent = true
+    live.commandsSig = JSON.stringify(availableCommands)
+    update(live.session.id, { sessionUpdate: 'available_commands_update', availableCommands })
+  }
+
+  /** After a turn: skills edited on disk, in the TUI or by a trust grant reach the menu. */
+  const commandsIfChanged = (live: Live) => {
+    if (sessions.get(live.session.id) !== live) return
+    const availableCommands = commandsFor(live.session)
+    if (JSON.stringify(availableCommands) !== live.commandsSig) sendCommands(live, availableCommands)
+  }
+
+  /** Every live session gets the command list again after skills changed. */
+  const refreshCommands = () => { for (const live of sessions.values()) sendCommands(live) }
+
+  // ── ACP ────────────────────────────────────────────────────────────────────
+
+  peer.onRequest('initialize', (p: any) => {
+    clientCapabilities = p?.clientCapabilities ?? {}
+    return {
+      protocolVersion: 1,
+      agentCapabilities: { loadSession: true, promptCapabilities: { image: true, embeddedContext: true } },
+      agentInfo: { name: 'localcode', title: 'LocalCode', version: getAppVersion() },
+      authMethods: [],
+    }
+  })
+
+  peer.onRequest('session/new', (p: any) => {
+    const kind = sessionKind(p)
+    // A chat has no folder: any cwd sent with it is ignored.
+    const live = open(createSession(kind === 'chat' ? { kind } : { cwd: absoluteCwd(p) }))
+    const { session } = live
+    // After the reply: the client knows the session only once it has the id.
+    // A prompt that comes first sends them itself.
+    setImmediate(() => { if (!live.commandsSent) sendCommands(live) })
+    // A chat has build mode only, so a client offers no mode picker.
+    const availableModes = session.kind === 'chat' ? MODES.filter((m) => m.id === 'build') : MODES
+    return { sessionId: session.id, modes: { currentModeId: session.mode, availableModes } }
+  })
+
+  peer.onRequest('session/load', (p: any) => {
+    let live = typeof p?.sessionId === 'string' ? sessions.get(p.sessionId) : undefined
+    const stored = !live && typeof p?.sessionId === 'string' ? loadChat(p.sessionId) : null
+    // A chat comes back as a chat, with no folder to ask for.
+    const isChat = (live?.session.kind ?? stored?.kind) === 'chat'
+    const cwd = isChat ? undefined : absoluteCwd(p)
+    if (!live) {
+      if (!stored) throw fail(NOT_FOUND, `Session not found: ${String(p?.sessionId)}`)
+      live = open(createSession({ cwd, stored }))
+    }
+    const replay = mapper(live.session, false)
+    const { transcript } = live.session
+    // Only the latest usage is news; the ones before it were overtaken.
+    let lastUsage = -1
+    transcript.forEach((e, i) => { if (e.kind === 'usage') lastUsage = i })
+    transcript.forEach((e, i) => { if (e.kind !== 'usage' || i === lastUsage) replay.push(e) })
+    // A turn that never ended (the agent was killed) left its calls open.
+    if (!live.session.busy) replay.failOpen()
+    replay.closeAsks()
+    replay.dispose()
+    sendCommands(live)
+    return {}
+  })
+
+  peer.onRequest('session/prompt', async (p: any) => {
+    const live = need(p?.sessionId)
+    if (!live.commandsSent) sendCommands(live)
+    const cancels = live.cancels
+    const { text, attachments, skipped } = await promptInput(p?.prompt, live.session.cwd)
+    // Cancelled or deleted while the attachments loaded.
+    if (live.cancels !== cancels || sessions.get(live.session.id) !== live) return { stopReason: 'cancelled' }
+    for (const note of skipped) live.mapper.push({ kind: 'notice', text: note })
+    const cmd = parseSlashCommand(text)
+    let reason: StopReason
+    if (cmd && live.session.kind === 'chat' && cmd !== 'compact') {
+      // /init, /review and /undo work on a project folder.
+      live.session.commandReply(text.trim(), CHAT_REFUSAL)
+      reason = 'end_turn'
+    } else if (cmd) {
+      const ctrl = new AbortController()
+      live.command = ctrl
+      try {
+        reason = await runSlashCommand(cmd, {
+          session: live.session,
+          // The session sends it on as an agent message and keeps it for session/load.
+          say: (t) => live.session.commandReply(`/${cmd}`, t),
+          signal: ctrl.signal,
+        })
+      } finally {
+        if (live.command === ctrl) live.command = null
+      }
+    } else {
+      reason = await live.session.prompt(text, { attachments })
+    }
+    commandsIfChanged(live)
+    // The error itself already went out as a message.
+    return { stopReason: reason === 'error' ? 'end_turn' : reason }
+  })
+
+  peer.onNotification('session/cancel', (p: any) => {
+    const live = typeof p?.sessionId === 'string' ? sessions.get(p.sessionId) : undefined
+    if (!live) return
+    live.cancels++
+    live.command?.abort()
+    live.session.cancel()
+  })
+
+  peer.onRequest('session/set_mode', (p: any) => {
+    const live = need(p?.sessionId)
+    if (!isMode(p?.modeId)) throw badParams(`Unknown mode: ${String(p?.modeId)}`)
+    if (live.session.kind === 'chat' && p.modeId !== live.session.mode) throw badParams('A chat has no modes.')
+    // setMode reports a change itself; an unchanged mode is confirmed here.
+    if (live.session.mode === p.modeId) update(live.session.id, { sessionUpdate: 'current_mode_update', currentModeId: p.modeId })
+    else live.session.setMode(p.modeId)
+    return {}
+  })
+
+  // ── LocalCode extensions ───────────────────────────────────────────────────
+
+  peer.onRequest('_localcode/chats/list', () => listChats())
+
+  peer.onRequest('_localcode/chats/delete', (p: any) => {
+    if (typeof p?.id !== 'string') throw badParams('id is required')
+    const live = sessions.get(p.id)
+    if (live) {
+      // dispose() stops the turn without saving, so the file stays deleted.
+      live.cancels++
+      live.command?.abort()
+      live.session.dispose()
+      live.session.removeAllListeners('event')
+      live.mapper.dispose()
+      presence.remove(live.presenceKey)
+      sessions.delete(p.id)
+    }
+    if (!deleteChat(p.id) && !live) throw fail(NOT_FOUND, `Chat not found: ${p.id}`)
+    return {}
+  })
+
+  peer.onRequest('_localcode/chats/rename', (p: any) => {
+    if (typeof p?.id !== 'string' || typeof p?.title !== 'string') throw badParams('id and title are required')
+    const live = sessions.get(p.id)
+    if (live) {
+      live.session.title = p.title
+      // Its name on the hub follows.
+      live.session.emit('state')
+    }
+    if (!renameChat(p.id, p.title) && !live) throw fail(NOT_FOUND, `Chat not found: ${p.id}`)
+    return {}
+  })
+
+  peer.onRequest('_localcode/settings/get', () => settingsView(cm().get()))
+
+  peer.onRequest('_localcode/settings/set', (p: any) => {
+    const def = SETTINGS.find((d) => d.id === p?.id)
+    if (!def) throw badParams(`Unknown setting: ${String(p?.id)}`)
+    if (def.id === 'trusted') {
+      // Folders only get trusted through a permission answer; here they can only be removed.
+      const current = cm().listTrusted()
+      const v = p?.value
+      if (!Array.isArray(v) || !v.every((x) => typeof x === 'string' && current.includes(x))) {
+        throw badParams('Trusted folders can only be removed here.')
+      }
+      cm().set({ trustedPaths: current.filter((x) => v.includes(x)) })
+      return settingsView(cm().get())
+    }
+    if (def.id === 'model') throw badParams('Use _localcode/models/set')
+    if (def.kind === 'action' || !def.set) throw badParams(`${def.id} cannot be set this way`)
+    def.set(cm(), settingValue(def.id, p?.value))
+    if (def.id === 'hub') presence.refresh()
+    return settingsView(cm().get())
+  })
+
+  // ── skills ──
+  const skillCwd = (p: any): string | undefined => {
+    if (p?.cwd === undefined || p.cwd === null) return undefined
+    if (typeof p.cwd !== 'string' || !isAbsolute(p.cwd)) throw badParams('cwd must be an absolute path')
+    return p.cwd
+  }
+  const skillName = (p: any): string => {
+    if (typeof p?.name !== 'string' || !p.name) throw badParams('name is required')
+    return p.name
+  }
+  const skillScope = (p: any) => {
+    if (p?.scope !== 'user' && p?.scope !== 'project') throw badParams('scope is user or project')
+    return p.scope as 'user' | 'project'
+  }
+  const trustedCwd = (cwd: string | undefined) => !!cwd && cm().isTrusted(cwd)
+  /** saveSkill and deleteSkill explain themselves; their errors reach the client as bad params. */
+  const asParams = <T>(fn: () => T): T => {
+    try { return fn() } catch (e) { throw badParams((e as Error).message) }
+  }
+
+  peer.onRequest('_localcode/skills/list', (p: any) => {
+    const cwd = skillCwd(p)
+    const trusted = trustedCwd(cwd)
+    const { skills, skipped } = discoverSkills(cwd ?? null, { trusted })
+    return {
+      skills: skills.map((s) => ({
+        name: s.name, description: s.description, scope: s.scope, path: s.file,
+        enabled: cm().isSkillEnabled(s.name), editable: isEditableSkill(s, cwd ?? null, trusted), warnings: s.warnings,
+      })),
+      skipped: skipped.map((k) => ({ path: k.file, reason: k.reason })),
+    }
+  })
+
+  peer.onRequest('_localcode/skills/get', (p: any) => {
+    const name = skillName(p)
+    const cwd = skillCwd(p)
+    const trusted = trustedCwd(cwd)
+    const s = discoverSkills(cwd ?? null, { trusted }).skills.find((x) => x.name === name)
+    if (!s) throw badParams(`No skill named ${name}`)
+    return {
+      name: s.name, description: s.description, body: readSkill(s).body, path: s.file, scope: s.scope,
+      editable: isEditableSkill(s, cwd ?? null, trusted), truncated: s.truncated === true,
+    }
+  })
+
+  peer.onRequest('_localcode/skills/set', (p: any) => {
+    const name = skillName(p)
+    if (typeof p?.enabled !== 'boolean') throw badParams('enabled takes true or false')
+    cm().setSkillEnabled(name, p.enabled)
+    refreshCommands()
+    return {}
+  })
+
+  peer.onRequest('_localcode/skills/save', (p: any) => {
+    const input = {
+      name: skillName(p), description: typeof p?.description === 'string' ? p.description : '',
+      body: typeof p?.body === 'string' ? p.body : '', scope: skillScope(p), cwd: skillCwd(p), overwrite: p?.overwrite === true,
+    }
+    const r = asParams(() => saveSkill(input))
+    refreshCommands()
+    return r
+  })
+
+  peer.onRequest('_localcode/skills/delete', (p: any) => {
+    const input = { name: skillName(p), scope: skillScope(p), cwd: skillCwd(p) }
+    asParams(() => deleteSkill(input))
+    refreshCommands()
+    return {}
+  })
+
+  // ── agents on the hub ──
+  peer.onRequest('_localcode/agents/list', async () => {
+    const agents = await presence.list()
+    const self: Record<string, string> = {}
+    for (const [sessionId, live] of sessions) {
+      const id = presence.agentId(live.presenceKey)
+      if (id) self[sessionId] = id
+    }
+    return { agents, self }
+  })
+
+  /** A hub failure as a sentence for the app's user. */
+  const hubFailure = (e: any) => {
+    if (e?.code === HUB_ERROR.NOT_FOUND) return fail(HUB_ERROR.NOT_FOUND, 'That agent is not on the hub any more.')
+    if (typeof e?.code === 'number') return fail(e.code, String(e.message))
+    return fail(RPC.INTERNAL, 'Could not reach the agent hub.')
+  }
+  const hubTarget = (p: any): string => {
+    if (typeof p?.target !== 'string' || !p.target) throw badParams('target is required')
+    if (!presence.enabled()) throw fail(HUB_ERROR.REFUSED, 'Talking to other agents is off. Turn it on in Settings.')
+    return p.target
+  }
+
+  // The app's user writes to an agent: sent as "you", never as one of the chats.
+  peer.onRequest('_localcode/agents/send', async (p: any) => {
+    if (typeof p?.text !== 'string' || !p.text.trim()) throw badParams('text is required')
+    const target = hubTarget(p)
+    try {
+      await presence.sendAsHuman(target, p.text)
+    } catch (e) {
+      throw hubFailure(e)
+    }
+    return {}
+  })
+
+  peer.onRequest('_localcode/agents/read', async (p: any) => {
+    const target = hubTarget(p)
+    try {
+      return await presence.read(target)
+    } catch (e) {
+      throw hubFailure(e)
+    }
+  })
+
+  const agentsChanged = () => peer.notify('_localcode/agents/changed', {})
+  presence.on('changed', agentsChanged)
+
+  peer.onRequest('_localcode/models/list', () => modelList())
+
+  peer.onRequest('_localcode/models/set', (p: any) => {
+    if (typeof p?.model !== 'string' || !p.model.trim()) throw badParams('model is required')
+    const mode = p?.mode
+    if (mode !== undefined && mode !== 'plan' && mode !== 'debug') throw badParams('mode must be plan or debug')
+    const llm = cm().get().llm
+    if (mode) cm().setLLM({ modeModels: { ...llm.modeModels, [mode]: p.model } })
+    else cm().setLLM({ model: p.model })
+    return modelList()
+  })
+
+  // Only the changes of that chat: several chats share this process.
+  peer.onRequest('_localcode/undo', (p: any) => {
+    if (typeof p?.sessionId !== 'string') throw badParams('sessionId is required')
+    return p.all ? checkpoints.undoTask(p.sessionId) : checkpoints.undoLast(p.sessionId)
+  })
+
+  peer.onRequest('_localcode/fs/complete', async (p: any) => {
+    if (typeof p?.cwd !== 'string' || !isAbsolute(p.cwd)) throw badParams('cwd must be an absolute path')
+    const query = typeof p?.query === 'string' ? p.query : ''
+    const files = await completionFiles(p.cwd)
+    return files
+      .map((f) => ({ f, score: fuzzyScore(query, f) }))
+      .filter((x): x is { f: string; score: number } => x.score !== null)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, COMPLETE_LIMIT)
+      .map((x) => x.f)
+  })
+
+  peer.onRequest('_localcode/update/check', () => checkForUpdate(getAppVersion(), { force: true }))
+
+  peer.onRequest('_localcode/info', () => ({
+    version: getAppVersion(),
+    configPath: cm().getConfigPath(),
+    workspaceDir: cm().get().workspaceDir,
+  }))
+
+  let shut = false
+  const shutdown = () => {
+    if (shut) return
+    shut = true
+    presence.off('changed', agentsChanged)
+    for (const live of sessions.values()) {
+      live.command?.abort()
+      live.session.cancel()
+      live.session.flush()
+      live.mapper.dispose()
+      presence.remove(live.presenceKey)
+    }
+  }
+
+  // The client is gone: stop what is running so the process can exit.
+  peer.onClose(shutdown)
+
+  return { peer, shutdown }
+}
