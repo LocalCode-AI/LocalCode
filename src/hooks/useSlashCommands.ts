@@ -5,8 +5,13 @@ import { AgentRuntime, DiffPreview, PLAN_ALLOWED_TOOLS } from '../agent/AgentRun
 import { ConfigManager } from '../config/ConfigManager'
 import { runShell, runProgram } from '../agent/tools/shell'
 import { checkpoints, displayPath } from '../agent/checkpoints'
+import { fileHistory, type FileOutcome } from '../agent/fileHistory'
+import { outcomeLines, relativeOutcomes, relativePlans, rewindSummary, type RewindMode } from '../core/rewind'
+import type { RewindFiles, RewindItem } from '../components/RewindPicker'
 import { describeTool } from '../shared/toolText'
-import { LLMRouter } from '../llm/LLMRouter'
+import { LLMRouter, DEFAULT_URLS, providerLabel } from '../llm/LLMRouter'
+import { apiKeyOf } from '../llm/providers/OpenAICompatibleProvider'
+import type { LLMProvider } from '../shared/types'
 import { lspCheck, skippedNote } from '../lsp/LspRunner'
 import { LspManager } from '../lsp/LspManager'
 import {
@@ -31,9 +36,20 @@ import { getAppVersion } from '../shared/version'
 import { installInfo, latestVersion, semverGt, updateSteps } from '../shared/updateChecker'
 import { KNOWN_SERVERS, findServer, installServer, serverLabel, LSP_DIR } from '../lsp/installer'
 import { titleFrom } from '../core/ChatSession'
+import { upsertTodoList } from '../components/TodoList'
 import { newChatId } from '../core/chatStore'
 import { Presence, type PresenceTarget } from '../hub/presence'
 import type { PermissionAsk } from '../hub/types'
+import { COMPACTED_NOTICE, compactionDue, conversationDigest, summarize, summaryMessage } from '../core/compact'
+import { remember, rememberReply } from '../agent/remember'
+import { prefs } from '../shared/settings'
+import { permissionsCommand } from '../security/permissionsCommand'
+import { hooksReport } from '../hooks-runtime'
+import { mcp, mcpCommand } from '../mcp/manager'
+import { worktreeCommand } from './worktreeCommand'
+
+/** The MCP tools offered in this folder. */
+const mcpTools = (cwd: string) => mcp.tools(cwd).tools
 
 
 interface ConfirmRequest {
@@ -43,6 +59,8 @@ interface ConfirmRequest {
   dangerous?: boolean
   /** Only allow and deny: no "trust this folder". */
   once?: boolean
+  /** An allow rule the card offers ("Always allow npm test"). */
+  rule?: string
   /** A foreign agent's request: answered here, not by the running turn. */
   answer?: (allowed: boolean) => void
 }
@@ -77,10 +95,15 @@ interface SlashCommandsState {
   messages: AgentMessage[]
   convHistory: Message[]
   debugMode: boolean
+  /** Tokens the last request used, and the model's context window (null: unknown). */
+  contextTokens: number
+  contextLimit: number | null
 }
 
 interface SlashCommandsOptions {
   cwd: string
+  /** The agent works in another folder from now on (/worktree). */
+  setCwd?: (cwd: string) => void
   exit: () => void
   addMsg: (msg: Omit<AgentMessage, 'id' | 'timestamp'>) => void
   showInfo: (title: string, lines: string[]) => void
@@ -114,6 +137,8 @@ interface SlashCommandsOptions {
   setHelpOpen: (b: boolean) => void
   /** Put text on the clipboard and say so; `what` names it ("the last answer"). */
   copyText: (text: string, what: string) => void
+  /** Open the list of your messages to go back to (/rewind). */
+  setRewindOpen?: (b: boolean) => void
   s: MutableRefObject<SlashCommandsState>
   agentRef: MutableRefObject<AgentRuntime | null>
   taskQueueRef: MutableRefObject<QueuedTask[]>
@@ -131,14 +156,14 @@ const SHELL_OUTPUT_LINES = 200
 
 export function useSlashCommands(opts: SlashCommandsOptions) {
   const {
-    cwd, exit, addMsg, showInfo,
+    cwd, setCwd, exit, addMsg, showInfo,
     setInputValue, setHistIndex, setPickerIdx,
     setAgentStatus, setCurrentTokens, setTokenCount,
     setHistory, setMessages, setConvHistory, setAttachments,
     setMode, setConnectPopup, setModelPicker, setModelLoading,
     setModelList, setFilePicker, setFileList, setConfirm,
     setPluginCmds, setInfoScroll, setContextTokens, setLiveOutput,
-    setSettingsOpen, setHelpOpen, copyText,
+    setSettingsOpen, setHelpOpen, copyText, setRewindOpen,
     s, agentRef, taskQueueRef, crashCompactRef,
     tokenBufRef, tokenCntRef, tokenFlushRef, toolMsgsRef,
     streamInThinkingRef, agentStartTimeRef,
@@ -181,11 +206,20 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
   const lastAnswerRef = useRef<string | null>(null)
   /** The chat's name on the hub: from the first prompt, the folder until then. */
   const titleRef = useRef('')
+  // The folder as of now, for callbacks made once (the hub's view of this session).
+  const cwdRef = useRef(cwd)
+  cwdRef.current = cwd
   // The runtime's owner id for this chat, so the agent tools know which chat calls them.
   // /new and /clear start a fresh chat, so a new id (agent_send approvals do not carry over).
   const chatIdRef = useRef(newChatId())
   const hubRef = useRef<{ events: EventEmitter; target: PresenceTarget } | null>(null)
   const runTaskRef = useRef<(input: string, skillCmd: ReturnType<typeof expandSkillCommand>, delivered?: Delivered) => Promise<void>>()
+  // ── Rewind ────────────────────────────────────────────────────────────────
+  // Where each of your messages began: the conversation the model had before it, and the file
+  // turn it began at. Kept for this run of the app; a session loaded from disk rebuilds the
+  // conversation and has no file checkpoints.
+  const rewindMarks = useRef(new Map<string, { conv: Message[]; files: number | null }>())
+  const rewindSeq = useRef(0)
   const emitState = () => { hubRef.current?.events.emit('state') }
 
   const settle = (d: Delivered, r: string | Error) => {
@@ -275,7 +309,7 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
     const target: PresenceTarget = {
       get chatId() { return chatIdRef.current },
       name: () => titleRef.current || basename(cwd),
-      cwd: () => cwd,
+      cwd: () => cwdRef.current,
       running: () => turnRef.current !== null,
       waitingForPermission: () => permissionRef.current,
       hops: () => turnRef.current?.delivered?.hops ?? 0,
@@ -311,6 +345,50 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
       showAsk()
     }
   }, [confirmOpen])
+
+  // ── Automatic compaction ─────────────────────────────────────────────────
+  // Before a turn, never in one: a conversation that filled most of the
+  // context window is summarized first (the autoCompact setting).
+  const compactRef = useRef<AbortController | null>(null)
+
+  /** Summarizes the conversation for `turn` when it is due; the new history, or null when nothing changed. */
+  const autoCompact = async (turn: Turn, mode: string): Promise<Message[] | null> => {
+    const { convHistory, contextTokens, contextLimit } = s.current
+    if (convHistory.length === 0 || !compactionDue(contextTokens, contextLimit, prefs(cm.get()).autoCompact)) return null
+    const ctl = new AbortController()
+    compactRef.current = ctl
+    try {
+      const summary = await summarize(conversationDigest(convHistory), LLMRouter.forMode(cm.get().llm, mode), ctl.signal)
+      if (turnRef.current !== turn) return null
+      // An empty summary would make the agent forget everything: keep the history.
+      if (!summary) {
+        addMsg({ type: 'thinking', content: 'Could not compact the conversation: the model returned no summary.' })
+        return null
+      }
+      const next = [summaryMessage(summary)]
+      setConvHistory(next)
+      setContextTokens(0)
+      addMsg({ type: 'thinking', content: COMPACTED_NOTICE })
+      return next
+    } catch (err) {
+      if (turnRef.current !== turn || ctl.signal.aborted) return null
+      // The prompt still runs, on the full conversation.
+      addMsg({ type: 'thinking', content: `Could not compact the conversation: ${err instanceof Error ? err.message : String(err)}` })
+      return null
+    } finally {
+      if (compactRef.current === ctl) compactRef.current = null
+    }
+  }
+
+  /** ctrl+c while compacting: stop it, and the prompt it was for. Returns whether one was running. */
+  const stopCompaction = (): boolean => {
+    const ctl = compactRef.current
+    if (!ctl) return false
+    compactRef.current = null
+    ctl.abort()
+    cancelDelivered()
+    return true
+  }
 
   /** Runs one prompt as an agent turn: yours, or one another agent delivered. */
   const runTask = async (input: string, skillCmd: ReturnType<typeof expandSkillCommand>, delivered?: Delivered) => {
@@ -354,9 +432,15 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
     if (delivered) {
       addMsg({ type: 'text', content: `From ${delivered.from}: ${cleanInput}${attLabel}` })
     } else {
-      addMsg({ type: 'text', content: `> ${cleanInput}${attLabel}` })
+      const turnKey = `${chatIdRef.current}:${++rewindSeq.current}`
+      rewindMarks.current.set(turnKey, { conv: s.current.convHistory, files: fileHistory.nextSeq(chatIdRef.current) })
+      addMsg({ type: 'text', content: `> ${cleanInput}${attLabel}`, turn: turnKey })
       setAttachments([])
     }
+
+    const compacted = await autoCompact(turn, mode)
+    // ctrl+c while it was compacting: the prompt does not run.
+    if (turnRef.current !== turn) return
 
     const agent = new AgentRuntime()
     agentRef.current = agent
@@ -416,7 +500,8 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
       tokenBufRef.current = ''
       tokenCntRef.current = 0
       setCurrentTokens('')
-      addMsg({ type: 'tool_call', content: toolCall.tool, toolCall })
+      // The to-do list is drawn from its result, as the list itself.
+      if (toolCall.tool !== 'todo_write') addMsg({ type: 'tool_call', content: toolCall.tool, toolCall })
     })
     agent.on(
       'tool_result',
@@ -442,6 +527,11 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
             content: `Tool "${toolCall.tool}" result:\n${toolOut}`,
           },
         )
+        // A new version of the to-do list ticks off the turn's list in place.
+        if (toolCall.tool === 'todo_write' && result.success) {
+          setMessages((prev) => upsertTodoList(prev, toolCall, result))
+          return
+        }
         addMsg({
           type: 'tool_result',
           content: '',
@@ -458,16 +548,18 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
         diffPreview,
         dangerous,
         once,
+        rule,
       }: {
         toolCall: ToolCall
         reason: string
         diffPreview?: DiffPreview
         dangerous?: boolean
         once?: boolean
+        rule?: string
       }) => {
         permissionRef.current = true
         yieldAsk()
-        setConfirm({ toolCall, reason, diffPreview, dangerous, once })
+        setConfirm({ toolCall, reason, diffPreview, dangerous, once, rule })
         emitState()
       },
     )
@@ -578,7 +670,8 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
         }
       },
     )
-    const { convHistory } = s.current
+    // The state update of a compaction may not have reached s yet.
+    const convHistory = compacted ?? s.current.convHistory
     // Plan mode can only read. Asked to carry out the plan, switch to build
     // mode instead of letting the agent go round in circles.
     let runMode = mode
@@ -726,6 +819,30 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
         return
       }
 
+      // ── /worktree ─────────────────────────────────────────────────────────────
+      if (input === '/worktree' || input.startsWith('/worktree ')) {
+        await worktreeCommand(input.slice('/worktree'.length), {
+          cwd,
+          title: titleRef.current,
+          running: s.current.isRunning,
+          say: (title, lines) => addMsg({ type: 'command', commandTitle: title, content: lines.join('\n') }),
+          error: (text) => addMsg({ type: 'error', content: text }),
+          info: (title, lines) => showInfo(title, lines),
+          moveTo: (dir) => {
+            cwdRef.current = dir
+            setCwd?.(dir)
+            // One session per TUI process: paths shown relative follow it.
+            try { process.chdir(dir) } catch { /* the shown paths stay absolute */ }
+          },
+          ask: (question) => new Promise<boolean>((resolve) => setConfirm({
+            toolCall: { tool: 'worktree', arguments: {} }, reason: question, once: true, answer: resolve,
+          })),
+        })
+        cm.addHistory(input)
+        setHistory(cm.getHistory())
+        return
+      }
+
       // ── /diff ─────────────────────────────────────────────────────────────────
       if (input === '/diff') {
         const git = (args: string[]) =>
@@ -814,6 +931,9 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
           }),
           ...(plugins.length
             ? ['', '**From plugins**', '', ...plugins.map((t) => `  ${t.name.padEnd(18)} : ${t.description}`)]
+            : []),
+          ...(mcpTools(cwd).length
+            ? ['', `**From MCP servers${mode === 'plan' ? ' (not in plan mode)' : ''}**`, '', ...mcpTools(cwd).map((t) => `  ${t.name} : ${t.description}`), '', '  /mcp lists the servers']
             : []),
         ])
         return
@@ -937,26 +1057,16 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
               addMsg({ type: 'done', content: `Model → ${val}` })
               break
             case 'provider': {
-              if (!val || !['ollama', 'lmstudio'].includes(val.toLowerCase())) {
+              if (!val || !Object.keys(DEFAULT_URLS).includes(val.toLowerCase())) {
                 addMsg({
                   type: 'error',
                   content:
-                    'Available providers: ollama  lmstudio\n  /config provider ollama\n  /config provider lmstudio',
+                    'Available providers: ollama  lmstudio  openai-compatible\n  /config provider ollama\n  /config provider lmstudio\n  /config provider openai-compatible',
                 })
                 break
               }
-              const defaults =
-                val === 'lmstudio'
-                  ? {
-                      provider: 'lmstudio' as any,
-                      baseURL: 'http://localhost:1234/v1',
-                      model: cm.get().llm.model,
-                    }
-                  : {
-                      provider: 'ollama' as any,
-                      baseURL: 'http://localhost:11434',
-                      model: cm.get().llm.model,
-                    }
+              const chosen = val.toLowerCase() as LLMProvider
+              const defaults = { provider: chosen, baseURL: DEFAULT_URLS[chosen], model: cm.get().llm.model }
               cm.setLLM(defaults)
               addMsg({
                 type: 'done',
@@ -1008,6 +1118,33 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
         setConvHistory([])
         setInfoScroll(0)
         chatIdRef.current = newChatId()
+        return
+      }
+
+      // ── /hooks ────────────────────────────────────────────────────────────────
+      if (input === '/hooks') {
+        const userFile = cm.getConfigPath().replace(/^.*[\\/](\.localcode[\\/])/, '~/$1').replace(/\\/g, '/')
+        showInfo('hooks', hooksReport(cwd, userFile))
+        return
+      }
+
+      // ── /mcp ──────────────────────────────────────────────────────────────────
+      if (input === '/mcp' || input.startsWith('/mcp ')) {
+        const r = mcpCommand(input.slice(4), cwd)
+        if (r.ok) showInfo('mcp', r.lines)
+        else addMsg({ type: 'error', content: r.lines.join(' ') })
+        cm.addHistory(input)
+        setHistory(cm.getHistory())
+        return
+      }
+
+      // ── /permissions ──────────────────────────────────────────────────────────
+      if (input === '/permissions' || input.startsWith('/permissions ')) {
+        const reply = permissionsCommand(input.slice('/permissions'.length), cwd)
+        if (reply.kind === 'info') showInfo(reply.title, reply.lines)
+        else addMsg({ type: reply.kind, content: reply.text })
+        cm.addHistory(input)
+        setHistory(cm.getHistory())
         return
       }
 
@@ -1174,6 +1311,28 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
         return
       }
 
+      // ── /remember, and "# note" ───────────────────────────────────────────────
+      // A note for every future task, as a bullet point in the project rules.
+      // "#" only for one line: a pasted Markdown text goes to the model.
+      if (/^\/remember(\s|$)/.test(input) || (input.startsWith('#') && !input.includes('\n'))) {
+        const note = input.startsWith('#') ? input.replace(/^#+/, '') : input.replace(/^\/remember/, '')
+        const r = remember(cwd, note)
+        if (r.ok) {
+          const [, ...extra] = rememberReply(r).split('\n')
+          addMsg({
+            type: 'command',
+            // The verb column is 8 wide.
+            commandTitle: r.created ? `created ${r.file}` : `noted in ${r.file}`,
+            content: [`  ${r.note}`, ...extra.map((l) => `  ${l}`)].join('\n'),
+          })
+        } else {
+          addMsg({ type: 'error', content: r.error })
+        }
+        cm.addHistory(input)
+        setHistory(cm.getHistory())
+        return
+      }
+
       // ── /init ─────────────────────────────────────────────────────────────────
       if (input === '/init') {
         const existing = projectInstructionsPath(cwd)
@@ -1196,6 +1355,18 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
             addMsg({ type: 'error', content: `Could not create LOCALCODE.md: ${(err as Error).message}` })
           }
         }
+        cm.addHistory(input)
+        setHistory(cm.getHistory())
+        return
+      }
+
+      // ── /rewind ───────────────────────────────────────────────────────────────
+      if (input === '/rewind') {
+        if (isRunning) {
+          addMsg({ type: 'error', content: 'The agent is still working. Stop it with ctrl+c first.' })
+          return
+        }
+        setRewindOpen?.(true)
         cm.addHistory(input)
         setHistory(cm.getHistory())
         return
@@ -1373,10 +1544,7 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
         setModelList([])
         ;(async () => {
           const cfg = cm.get()
-          const isOllama = cfg.llm.provider === 'ollama'
-          const list = isOllama
-            ? await LLMRouter.getOllamaProvider().listModels(cfg.llm.baseURL)
-            : await LLMRouter.getLMStudioProvider().listModels(cfg.llm.baseURL)
+          const list = await LLMRouter.listModels(cfg.llm)
           setModelList(list)
           setModelLoading(false)
         })()
@@ -1636,15 +1804,21 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
             '  /copy                          Copy the last answer',
             '  /export [file]                 Save the conversation as Markdown',
             '  /init                          Create LOCALCODE.md (project instructions)',
+            '  /remember <note>   # <note>    Add a note to the project instructions',
             '  /rules                         Show the project instructions',
             '  /skills                        List skills, /skills on|off <name>',
-            '  /compact                       Summarize & compress conversation',
+            '  /mcp                           MCP servers and their tools, /mcp on|off <name>',
+            '  /compact                       Summarize & compress conversation (automatic from 85% context)',
             '',
             '**Changes**',
             '  /undo                          Revert the last file change',
             '  /undo all                      Revert every change of the last task',
+            '  /rewind                        Go back to one of your messages (esc esc)',
             '  /diff                          What changed since the last commit',
             '  /review                        Let the agent review those changes',
+            '  /worktree                      Work on a separate branch in its own folder',
+            '  /worktree review|merge         Its diff, or merge it into the branch it came from',
+            '  /worktree keep|discard         Keep the branch, or delete it with its folder',
             '',
             '**Modes**',
             '  /mode build|plan|debug         Switch mode (tab cycles them)',
@@ -1658,6 +1832,7 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
             '  /settings  /config             Settings panel',
             '  /config provider ollama        Use Ollama  (localhost:11434)',
             '  /config provider lmstudio      Use LM Studio  (localhost:1234)',
+            '  /config provider openai-compatible  llama.cpp, vLLM, Jan, LocalAI  (localhost:8080)',
             '  /config model <name>           Switch model',
             '  /config url <url>              Set base URL',
             '  /config temperature <val>      Set temperature (0.0 to 1.0)',
@@ -1703,15 +1878,14 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
           showInfo('doctor', ['  Checking…'])
           const cfg = cm.get()
           const isOllama = cfg.llm.provider === 'ollama'
-          const healthy = isOllama
-            ? await LLMRouter.getOllamaProvider().checkHealth(cfg.llm.baseURL)
-            : await LLMRouter.getLMStudioProvider().checkHealth(
-                cfg.llm.baseURL,
-              )
-          const provName = isOllama ? 'Ollama' : 'LM Studio'
+          const isCompatible = cfg.llm.provider === 'openai-compatible'
+          const healthy = await LLMRouter.checkHealth(cfg.llm)
+          const provName = isCompatible ? 'Server' : providerLabel(cfg.llm.provider)
           const provHint = isOllama
             ? 'ollama serve'
-            : 'LM Studio → start Local Server'
+            : isCompatible
+              ? `start it at ${cfg.llm.baseURL || DEFAULT_URLS['openai-compatible']}`
+              : 'LM Studio → start Local Server'
           showInfo('doctor', [
             `  Node.js   : ✓ ${process.version}`,
             `  Platform  : ✓ ${process.platform}`,
@@ -1719,6 +1893,7 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
             `  Provider  : ${cfg.llm.provider}`,
             `  Model     : ${cfg.llm.model}`,
             `  URL       : ${cfg.llm.baseURL || '(default)'}`,
+            ...(isCompatible ? [`  API key   : ${apiKeyOf(cfg.llm) ? 'set' : 'not set'}`] : []),
             `  Config    : ${cm.getConfigPath()}`,
           ])
           break
@@ -1728,10 +1903,7 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
           showInfo('models', ['  Loading…'])
           const cfg = cm.get()
           const isOllama = cfg.llm.provider === 'ollama'
-          const models = isOllama
-            ? await LLMRouter.getOllamaProvider().listModels(cfg.llm.baseURL)
-            : await LLMRouter.getLMStudioProvider().listModels(cfg.llm.baseURL)
-          const provName = isOllama ? 'Ollama' : 'LM Studio'
+          const models = await LLMRouter.listModels(cfg.llm)
           showInfo(
             'models',
             models.length
@@ -1748,7 +1920,13 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
                     '',
                     '  $ ollama pull deepseek-coder',
                   ]
-                : [
+                : cfg.llm.provider === 'openai-compatible'
+                  ? [
+                      '  No models found on the OpenAI compatible server.',
+                      '',
+                      `  Is it running at ${cfg.llm.baseURL || DEFAULT_URLS['openai-compatible']}? /doctor checks it.`,
+                    ]
+                  : [
                     '  No LM Studio models found.',
                     '',
                     '  Open LM Studio and load a model.',
@@ -1832,7 +2010,63 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
     [addMsg, cwd, exit],
   )
 
-  return { handleSubmit, cancelDelivered }
+  /** Your messages, newest first, for /rewind. */
+  const rewindItems = (): RewindItem[] =>
+    s.current.messages.filter(isOwnMessage).map((m) => ({ id: m.id, text: ownText(m) })).reverse()
+
+  /** What going back to before message `id` would do to the files. */
+  const rewindPreview = (id: string): RewindFiles => {
+    const m = s.current.messages.find((x) => x.id === id)
+    const mark = m?.turn ? rewindMarks.current.get(m.turn) : undefined
+    if (!mark || mark.files === null) return { tracked: false, files: [], incomplete: false }
+    const plan = fileHistory.plan(chatIdRef.current, mark.files)
+    return { tracked: true, files: relativePlans(plan.files, cwd), incomplete: plan.incomplete }
+  }
+
+  /** Go back to before message `id`: the chat, the files, or both. The message lands in the prompt. */
+  const applyRewind = (id: string, mode: RewindMode, overwrite: boolean): void => {
+    const { messages, isRunning } = s.current
+    if (isRunning) {
+      addMsg({ type: 'error', content: 'The agent is still working. Stop it with ctrl+c first.' })
+      return
+    }
+    const idx = messages.findIndex((x) => x.id === id)
+    if (idx < 0 || !isOwnMessage(messages[idx])) return
+    const msg = messages[idx]
+    const mark = msg.turn ? rewindMarks.current.get(msg.turn) : undefined
+    const tracked = !!mark && mark.files !== null
+    let files: FileOutcome[] = []
+    let incomplete = false
+    if (mode !== 'chat' && tracked) {
+      incomplete = fileHistory.plan(chatIdRef.current, mark!.files!).incomplete
+      files = relativeOutcomes(fileHistory.restore(chatIdRef.current, mark!.files!, { overwrite }), cwd)
+      // The undo steps of those turns would write old content again.
+      checkpoints.forget(chatIdRef.current)
+    }
+    const summary = rewindSummary({ mode, files, incomplete, tracked })
+    const note = { type: 'command' as const, commandTitle: 'rewind', content: ['  ' + summary, ...outcomeLines(files)].join('\n') }
+    if (mode === 'files') {
+      addMsg(note)
+      return
+    }
+    const kept = messages.slice(0, idx)
+    for (const m of messages.slice(idx)) if (m.turn) rewindMarks.current.delete(m.turn)
+    setConvHistory(mark ? mark.conv : conversationFrom(kept))
+    setMessages([...kept, { ...note, id: `rewind-${Date.now()}`, timestamp: Date.now() }])
+    setInputValue(ownText(msg))
+  }
+
+  return { handleSubmit, cancelDelivered, stopCompaction, rewindItems, rewindPreview, applyRewind }
+}
+
+/** A message you typed (not another agent's, not a note like "> [btw]"). */
+function isOwnMessage(m: AgentMessage): boolean {
+  return m.type === 'text' && m.content.startsWith('> ') && !m.content.startsWith('> [')
+}
+
+/** The text you typed, without the attachment label the transcript adds. */
+function ownText(m: AgentMessage): string {
+  return m.content.slice(2).replace(/\s+\[[^\]]*\]$/, '')
 }
 
 /**

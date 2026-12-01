@@ -1,9 +1,10 @@
-export type LLMProvider = 'ollama' | 'lmstudio'
+export type LLMProvider = 'ollama' | 'lmstudio' | 'openai-compatible'
 
 export interface LLMConfig {
   provider: LLMProvider
   model: string
   baseURL?: string
+  /** openai-compatible only, sent as a bearer token; LOCALCODE_API_KEY wins. Never shown. */
   apiKey?: string
   temperature?: number
   maxTokens?: number
@@ -101,6 +102,8 @@ export interface AppConfig {
     animations?: boolean
     /** Mouse: hover, clicks and drag-to-copy. Off leaves the mouse to the terminal. */
     mouse?: boolean
+    /** Terminal bell when a task is done or a permission question waits. */
+    bell?: boolean
   }
   /** Discord status ("Rich Presence"). Off unless turned on. */
   discord?: { enabled?: boolean }
@@ -115,10 +118,34 @@ export interface AppConfig {
     /** Install a missing language server on first use. Unset means on. */
     autoInstall?: boolean
   }
+  /** The conversation the model sees. */
+  context?: {
+    /** Summarize it before the next prompt once the context window is nearly full. Unset means on. */
+    autoCompact?: boolean
+  }
+  /** MCP servers whose tools the agent gets, by name (Claude Code's format: command/args/env or url/headers). */
+  mcpServers?: Record<string, unknown>
+  /** How LocalCode uses MCP servers. */
+  mcp?: {
+    /** Servers turned off (user:<name> or project:<folder>:<name>). */
+    disabled?: string[]
+    /** Project servers allowed to start, by fingerprint of their config. */
+    approved?: string[]
+    /** Most MCP tools offered to the model at once (small models get lost in long lists). Default 25. */
+    maxTools?: number
+    /** How long one tool call may take, in seconds. Default 300. */
+    toolTimeoutSec?: number
+  }
   security: {
+    /**
+     * Not read: dangerous commands always ask. A permission rule naming one
+     * exactly (permissions.allow) lets it run without asking.
+     */
     allowDangerousCommands: boolean
     requireConfirmation: string[]
   }
+  /** Permission rules: deny, then ask, then allow, by tool and command (security/permissionRules). */
+  permissions?: { allow?: string[]; ask?: string[]; deny?: string[] }
 }
 
 export interface AgentMessage {
@@ -133,6 +160,8 @@ export interface AgentMessage {
   durationMs?: number
   /** Generation speed of the answer, in tokens per second. */
   tokensPerSec?: number
+  /** Your message: the key of where it began, for /rewind (this run of the app only). */
+  turn?: string
   debugInfo?: {
     iteration?: number
     tokens?: number

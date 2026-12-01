@@ -122,8 +122,10 @@ export const HELP_GROUPS: HintGroup[] = [
     title: 'Approvals',
     hints: [
       { keys: 'y', label: 'allow this one action' },
-      { keys: 't', label: 'trust this folder for the session' },
+      { keys: 't', label: 'trust this folder (remembered)' },
+      { keys: 'a', label: 'always allow this command or tool (a rule)' },
       { keys: 'n / esc', label: 'deny' },
+      { keys: '↑ ↓  space', label: 'a change in parts: move, take or leave one out' },
     ],
   },
   {
@@ -133,6 +135,7 @@ export const HELP_GROUPS: HintGroup[] = [
       { keys: '/settings', label: 'all settings in one place' },
       { keys: '/copy', label: 'copy the last answer' },
       { keys: '/undo', label: 'revert the last file change (/undo all: the task)' },
+      { keys: 'esc esc', label: 'go back to one of your messages (/rewind)' },
       { keys: 'ctrl+l', label: 'clear the screen and the transcript' },
       { keys: 'ctrl+c', label: 'abort the agent, or quit when idle' },
     ],

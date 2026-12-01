@@ -17,25 +17,39 @@ const agentsMode = args[0] === 'agents'
 // ── Flags ──────────────────────────────────────────────────────────────────
 if (!acpMode && !agentsMode && (args.includes('--help') || args.includes('-h'))) {
   process.stdout.write(`
-${chalk.bold.blue('⚡ LocalCode')} ${chalk.gray(`v${appVersion}`)} ${chalk.gray('— Futuristic AI Developer Terminal')}
+${chalk.bold.blue('⚡ LocalCode')} ${chalk.gray(`v${appVersion}`)} ${chalk.gray('· AI coding agent for local models')}
 
 ${chalk.bold('Usage:')}
   ${chalk.blue('localcode')}                        Start interactive TUI
-  ${chalk.blue('localcode')} <task>                 Run AI task directly
+  ${chalk.blue('localcode')} <task>                 Start the TUI and run the task
   ${chalk.blue('localcode')} --continue, -c         Pick up the last session in this folder
+  ${chalk.blue('localcode')} --worktree             Work on a new branch in a separate folder (git worktree)
   ${chalk.blue('localcode')} --provider <p>         Override LLM provider
   ${chalk.blue('localcode')} --model <m>            Override model
   ${chalk.blue('localcode')} acp                    Run as an ACP agent over stdio (desktop app, Zed)
   ${chalk.blue('localcode')} agents <cmd>           Talk to LocalCode sessions: list, send, read, wait, install-skill, start
   ${chalk.blue('localcode')} --help                 Show this help
 
+${chalk.bold('Scripts and CI:')}
+  ${chalk.blue('localcode')} --json <task>          Run without the TUI, print one JSON result on stdout
+  ${chalk.blue('localcode')} --json-stream <task>   One JSON line per event, the result last
+  ${chalk.blue('localcode')} --output-format json|json-stream <task>
+  ${chalk.blue('  --allow')} <pattern>              Allow what would ask, repeatable: edit, shell, git, web,
+                                   a tool name, or a command such as "npm test". The rest is denied.
+  Exit codes: 0 done, 1 failed or denied, 2 bad arguments.
+
+${chalk.bold('In the TUI:')}
+  /remember <note>  or  # <note>   Add a note to the project rules (LOCALCODE.md)
+  /compact                         Summarize the conversation (automatic from 85% context)
+  /worktree                        A separate branch: review, merge, keep or discard it
+
 ${chalk.bold('Examples:')}
   ${chalk.gray('localcode')}
   ${chalk.gray('localcode fix auth bug')}
   ${chalk.gray('localcode --provider ollama --model llama3 fix typescript errors')}
-  ${chalk.gray('localcode --provider openai --model gpt-4o create REST API')}
+  ${chalk.gray('localcode --json --allow edit --allow "npm test" fix the failing test')}
 
-${chalk.bold('Providers:')}  ollama · openai · claude · openrouter · lmstudio
+${chalk.bold('Providers:')}  lmstudio · ollama · openai-compatible (llama.cpp server, vLLM, Jan, LocalAI)
 
 ${chalk.bold('Config:')}  ~/.localcode/config.json
 `)
@@ -104,6 +118,55 @@ if (agentsMode) {
   await new Promise<never>(() => undefined)
 }
 
+// ── Script mode ────────────────────────────────────────────────────────────
+// `localcode --json <task>`: no TUI. stdout carries the JSON and nothing else,
+// so console output goes to stderr, as in ACP mode.
+const scriptMode = !acpMode && !agentsMode && args.some((a) => a === '--json' || a === '--json-stream' || a === '--output-format')
+if (scriptMode) {
+  const toStderr = (...parts: unknown[]) => { process.stderr.write(format(...parts) + '\n') }
+  console.log = toStderr
+  console.info = toStderr
+  console.debug = toStderr
+  console.warn = toStderr
+  const { parseScriptArgs, runScript, SCRIPT_USAGE } = await import('../script/run')
+  const parsed = parseScriptArgs(args)
+  let code = 2
+  if (!parsed || 'error' in parsed) {
+    process.stderr.write(`localcode: ${parsed ? parsed.error : 'No output format given.'}\n\n${SCRIPT_USAGE}`)
+  } else {
+    const [{ ConfigManager }, { loadPlugins }, { globalRegistry, globalCommandRegistry }, { killAllChildren }] = await Promise.all([
+      import('../config/ConfigManager'),
+      import('../plugins/loader.js'),
+      import('../plugins/registry.js'),
+      import('../agent/tools/shell'),
+    ])
+    // The same as for the TUI: the flags choose the server and model.
+    if (parsed.provider || parsed.model) {
+      ConfigManager.getInstance().setLLM({
+        ...(parsed.provider && { provider: parsed.provider as any }),
+        ...(parsed.model && { model: parsed.model }),
+      })
+    }
+    // Never fatal: a broken plugin must not fail the run.
+    await loadPlugins(globalRegistry, globalCommandRegistry).catch((err) => toStderr(`localcode: plugin load failed: ${err instanceof Error ? err.message : String(err)}`))
+    const stop = new AbortController()
+    const interrupt = () => stop.abort()
+    process.on('SIGINT', interrupt)
+    process.on('SIGTERM', interrupt)
+    try {
+      code = await runScript(parsed, { out: (s) => process.stdout.write(s), err: (s) => process.stderr.write(s) }, { cwd, signal: stop.signal })
+    } catch (err) {
+      toStderr(`localcode: ${err instanceof Error ? err.stack || err.message : String(err)}`)
+      code = 1
+    }
+    // Commands the run started end with it.
+    killAllChildren()
+  }
+  // Exit only once stdout and stderr are flushed: the JSON in a pipe must not be cut off.
+  process.stderr.write('', () => process.stdout.write('', () => process.exit(code)))
+  await new Promise<never>(() => undefined)
+}
+
 // ── TUI modules ────────────────────────────────────────────────────────────
 // One after another, in the order the static imports used to have: modules
 // with load-time side effects must not race each other.
@@ -118,6 +181,7 @@ const { ConfigManager } = await import('../config/ConfigManager')
 const { discordPresence } = await import('../discord/DiscordPresence')
 const { loadPlugins } = await import('../plugins/loader.js')
 const { globalRegistry, globalCommandRegistry } = await import('../plugins/registry.js')
+const { exitNote, setCurrentWorktree } = await import('../hooks/worktreeCommand')
 
 // ── Parse --provider / --model flags ──────────────────────────────────────
 let remaining = [...args]
@@ -132,17 +196,45 @@ function extractFlag(flag: string): string | undefined {
 
 const resume = remaining.includes('--continue') || remaining.includes('-c')
 remaining = remaining.filter((a) => a !== '--continue' && a !== '-c')
+const worktree = remaining.includes('--worktree')
+remaining = remaining.filter((a) => a !== '--worktree')
 const provider = extractFlag('--provider')
 const model = extractFlag('--model')
 
 if (provider || model) {
+  const { DEFAULT_URLS } = await import('../llm/providerInfo')
+  if (provider && !(provider in DEFAULT_URLS)) {
+    process.stderr.write(`Unknown provider "${provider}". Use one of: ${Object.keys(DEFAULT_URLS).join(', ')}.\n`)
+    process.exit(2)
+  }
+  const llm = ConfigManager.getInstance().get().llm
+  // A new provider gets its own usual address, unless the address was set by hand for another server.
+  const switching = provider && provider !== llm.provider
+  const movedAddress = switching && (!llm.baseURL || llm.baseURL === DEFAULT_URLS[llm.provider])
   ConfigManager.getInstance().setLLM({
-    ...(provider && { provider: provider as any }),
+    ...(provider && { provider: provider as keyof typeof DEFAULT_URLS & typeof llm.provider }),
+    ...(movedAddress && { baseURL: DEFAULT_URLS[provider] }),
     ...(model && { model }),
   })
 }
 
 const initialCommand = remaining.length > 0 ? remaining.join(' ') : undefined
+
+// ── --worktree: the session works on a new branch in a folder of its own ───
+let startCwd = cwd
+if (worktree) {
+  const { createWorktree, WorktreeError } = await import('../agent/worktree')
+  try {
+    const made = await createWorktree(cwd, initialCommand ?? '')
+    startCwd = made.cwd
+    // Paths the TUI shows relative are relative to the worktree.
+    process.chdir(startCwd)
+    setCurrentWorktree(made.info)
+  } catch (err) {
+    process.stderr.write(`localcode: ${err instanceof WorktreeError ? err.message : String(err)} Start without --worktree to work in this folder.\n`)
+    process.exit(1)
+  }
+}
 
 // ── Fullscreen ─────────────────────────────────────────────────────────────
 // In a terminal the UI owns the whole screen, like opencode: alternate screen,
@@ -179,6 +271,9 @@ function restoreTerminal(): void {
   restored = true
   fullscreen?.leave()
   if (deferredLogs.length) process.stderr.write(deferredLogs.join('\n') + '\n')
+  // Work on a branch of its own is easy to lose track of: say where it is.
+  const note = exitNote()
+  if (note) process.stderr.write(note + '\n')
 }
 
 function crash(err: unknown): void {
@@ -207,7 +302,7 @@ if (settings.discord) {
 
 // ── Launch Ink app ─────────────────────────────────────────────────────────
 const { waitUntilExit } = render(
-  React.createElement(App, { initialCommand, cwd, resume, wheel: mouse?.events, setMouse: fullscreen?.setMouse, onStatusChange: (s: string, dir: string) => discordPresence.update(s as any, dir) }),
+  React.createElement(App, { initialCommand, cwd: startCwd, resume, wheel: mouse?.events, setMouse: fullscreen?.setMouse, onStatusChange: (s: string, dir: string) => discordPresence.update(s as any, dir) }),
   fullscreen
     ? {
         stdout: fullscreen.stream,

@@ -7,7 +7,10 @@ import { theme, ICON } from '../shared/theme'
 const PROVIDERS = [
   { id: 'ollama', label: 'Ollama', defaultPort: '11434', urlSuffix: '' },
   { id: 'lmstudio', label: 'LM Studio', defaultPort: '1234', urlSuffix: '/v1' },
+  { id: 'openai-compatible', label: 'OpenAI compatible', defaultPort: '8080', urlSuffix: '/v1' },
 ]
+
+const LABEL_W = Math.max(...PROVIDERS.map((p) => p.label.length)) + 2
 
 type Step = 'provider' | 'ip' | 'port'
 
@@ -81,7 +84,7 @@ export const ConnectPopup: React.FC<Props> = ({ width, onConnect, onCancel }) =>
           return (
             <Text key={p.id}>
               <Text color={sel ? theme.primary : theme.textGhost}>{sel ? ICON.selected : ICON.unselected}</Text>
-              <Text color={sel ? theme.textBright : theme.textMuted} bold={sel}>{p.label.padEnd(12)}</Text>
+              <Text color={sel ? theme.textBright : theme.textMuted} bold={sel}>{p.label.padEnd(LABEL_W)}</Text>
               <Text color={theme.textFaint}>port {p.defaultPort}</Text>
             </Text>
           )

@@ -222,7 +222,10 @@ describe.skipIf(!existsSync(join(ROOT, 'dist', 'localcode.js')))('tui', () => {
     const s = await start({ home })
     await s.type('/settings')
     s.key(KEY.enter)
-    await s.until((t) => /settings/.test(t) && /discord status/.test(t))
+    await s.until((t) => /settings/.test(t) && /model and server/.test(t))
+    // The list is taller than the screen: ↑ wraps to its last row, which scrolls into view.
+    s.key(KEY.up)
+    await s.until((t) => /discord status/.test(t))
     const row = (await s.find('discord status'))!
     await s.click(row.x, row.y)
     await s.until((t) => /discord status\s+━+● on/.test(t))

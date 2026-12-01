@@ -36,6 +36,25 @@ function toWire(m: Message): Record<string, unknown> {
 }
 
 export class LMStudioProvider {
+  /** How errors name the server. */
+  protected readonly label: string = 'LM Studio'
+  protected readonly defaultBaseURL: string = DEFAULT_BASE_URL
+
+  /** Extra request headers (an API key); none for LM Studio. */
+  protected headers(_config: Pick<LLMConfig, 'apiKey'>): Record<string, string> {
+    return {}
+  }
+
+  /** The server's error text as it may be shown. */
+  protected errorText(text: string, _config: Pick<LLMConfig, 'apiKey'>): string {
+    return text
+  }
+
+  /** The error for a refused request. */
+  protected httpError(status: number, text: string): Error {
+    return new Error(`${this.label} error ${status}: ${text}`)
+  }
+
   async stream(
     messages: Message[],
     config: LLMConfig,
@@ -64,7 +83,7 @@ export class LMStudioProvider {
     tools?: ToolSchema[],
     onToolDelta?: (text: string) => void,
   ): Promise<StreamResult> {
-    const baseURL = (config.baseURL || DEFAULT_BASE_URL).replace(/\/$/, '')
+    const baseURL = (config.baseURL || this.defaultBaseURL).replace(/\/$/, '')
     let fullResponse = ''
     let totalTokens: number | undefined
     let completionTokens: number | undefined
@@ -82,7 +101,7 @@ export class LMStudioProvider {
     const response = await fetch(`${baseURL}/chat/completions`, {
       method: 'POST',
       signal: guard.signal,
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...this.headers(config) },
       body: JSON.stringify({
         model: config.model,
         messages: messages.map(toWire),
@@ -103,11 +122,11 @@ export class LMStudioProvider {
     })
 
     if (!response.ok) {
-      const text = await response.text()
+      const text = this.errorText(await response.text(), config)
       if (tools?.length && response.status >= 400 && response.status < 500 && /tool/i.test(text)) {
         throw new ToolsNotSupportedError(text.slice(0, 300))
       }
-      throw new Error(`LM Studio error ${response.status}: ${text}`)
+      throw this.httpError(response.status, text)
     }
 
     const reader = response.body!.getReader()

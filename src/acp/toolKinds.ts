@@ -36,6 +36,7 @@ const KINDS: Record<string, AcpToolKind> = {
   agent_send: 'other',
   agent_start: 'execute',
   http_request: 'fetch',
+  todo_write: 'think',
 }
 
 export function acpToolKind(tool: string): AcpToolKind {

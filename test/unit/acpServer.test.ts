@@ -87,7 +87,7 @@ describe('ACP server', () => {
     expect(text).toBe('Hello')
     expect(kinds(updates)).toContain('available_commands_update')
     const cmds = updates.find((u) => u.update.sessionUpdate === 'available_commands_update')!.update.availableCommands
-    expect(cmds.map((c: any) => c.name)).toEqual(expect.arrayContaining(['undo', 'compact', 'review', 'init']))
+    expect(cmds.map((c: any) => c.name)).toEqual(expect.arrayContaining(['undo', 'compact', 'review', 'init', 'remember']))
   })
 
   it('skills are commands and expand on prompt', async () => {
@@ -98,8 +98,8 @@ describe('ACP server', () => {
     const s: any = await client.request('session/new', { cwd: mkdtempSync(join(tmpdir(), 'lc-acp-cwd-')), mcpServers: [] })
     await client.request('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: '/a do it' }] })
     const cmds = updates.find((u) => u.update.sessionUpdate === 'available_commands_update')!.update.availableCommands
-    expect(cmds.map((c: any) => c.name)).toEqual(['undo', 'compact', 'review', 'init', 'a'])
-    expect(cmds[4].description).toBe('d'.repeat(100))
+    expect(cmds.map((c: any) => c.name)).toEqual(['undo', 'compact', 'review', 'init', 'remember', 'a'])
+    expect(cmds[5].description).toBe('d'.repeat(100))
     expect(made[0][0].runs[0].instruction).toMatch(/Skill body\.[\s\S]*for this task: do it$/)
     const second = setup()
     await second.client.request('session/load', { sessionId: s.sessionId, cwd: process.cwd() })
@@ -197,7 +197,7 @@ describe('ACP server', () => {
       await tick()
       const lists = () => updates.filter((u) => u.update.sessionUpdate === 'available_commands_update')
         .map((u) => u.update.availableCommands.map((c: any) => c.name))
-      expect(lists()).toEqual([['undo', 'compact', 'review', 'init', 'first']])
+      expect(lists()).toEqual([['undo', 'compact', 'review', 'init', 'remember', 'first']])
 
       // Unchanged skills: no new list.
       await client.request('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: 'one' }] })
@@ -206,12 +206,12 @@ describe('ACP server', () => {
       // Edited on disk (or in the TUI) meanwhile: the list follows after the turn.
       put('second')
       await client.request('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: 'two' }] })
-      expect(lists()).toEqual([['undo', 'compact', 'review', 'init', 'first'], ['undo', 'compact', 'review', 'init', 'first', 'second']])
+      expect(lists()).toEqual([['undo', 'compact', 'review', 'init', 'remember', 'first'], ['undo', 'compact', 'review', 'init', 'remember', 'first', 'second']])
 
       // A plugin command takes the name: the skill is not offered.
       globalCommandRegistry.addCommand({ cmd: '/second', description: 'P', handler: async () => ({ type: 'done', content: '' }) }, 'acp-test')
       await client.request('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: 'three' }] })
-      expect(lists().at(-1)).toEqual(['undo', 'compact', 'review', 'init', 'first'])
+      expect(lists().at(-1)).toEqual(['undo', 'compact', 'review', 'init', 'remember', 'first'])
     } finally {
       globalCommandRegistry.removePluginCommands('acp-test')
       rmSync(root, { recursive: true, force: true })

@@ -69,6 +69,8 @@ export interface AgentChatSummary {
   kind: 'code'
   agent: ForeignKind
   updatedAt: number
+  /** Opened from a session still open in a terminal, whose new entries show here as they come. */
+  following?: boolean
 }
 
 // ── Store ─────────────────────────────────────────────────────────────────────
@@ -158,6 +160,8 @@ export interface AgentChatHost {
   turn(sessionId: string, state: 'start' | 'end'): void
   notice(sessionId: string, severity: 'info' | 'error', text: string): void
   ask(params: any): Promise<any>
+  /** The chat started or stopped following its terminal session. */
+  following?(sessionId: string, on: boolean): void
 }
 
 interface Conn {
@@ -174,6 +178,12 @@ type ContentBlock = { type: string; [key: string]: unknown }
 const messageOf = (e: unknown) => String((e as { message?: unknown })?.message ?? e)
 const sentence = (s: string) => (/[.!?]$/.test(s) ? s : s + '.')
 const textOf = (blocks: ContentBlock[]) => blocks.filter((b) => b.type === 'text').map((b) => String(b.text ?? '')).join('\n')
+/** The text of a message another agent sent, without the note LocalCode puts before it for the model. */
+const withoutFromNote = (s: string) => s.replace(/^Message from the agent "[^"\n]*" \(not your user\)\.[^\n]*\n+/, '')
+
+/** How long a followed chat waits before it writes what came in to disk. */
+const FOLLOW_SAVE_MS = 2000
+
 const isChunk = (u: Update) => (u.sessionUpdate === 'agent_message_chunk' || u.sessionUpdate === 'agent_thought_chunk')
   && (u.content as any)?.type === 'text' && u._meta === undefined
 
@@ -207,6 +217,9 @@ export class AgentChat {
   private readonly state = new EventEmitter()
   /** On disk once it has a message. */
   private stored: boolean
+  /** Stops following the terminal session, while it does. */
+  private following: (() => void) | null = null
+  private saveTimer: NodeJS.Timeout | null = null
 
   constructor(
     readonly id: string,
@@ -235,7 +248,44 @@ export class AgentChat {
   }
 
   summary(): AgentChatSummary {
-    return summaryOf({ id: this.id, title: this.title, cwd: this.cwd, agent: this.agent, updatedAt: this.updatedAt })
+    const s = summaryOf({ id: this.id, title: this.title, cwd: this.cwd, agent: this.agent, updatedAt: this.updatedAt })
+    return this.following ? { ...s, following: true } : s
+  }
+
+  get isFollowing(): boolean { return this.following !== null }
+
+  /**
+   * An imported chat nobody wrote in from the app yet shows what its terminal session adds, as it
+   * comes. `start` begins following (with what to do with new updates and when it ends by itself)
+   * and returns what stops it, or null. Following again restarts it from a newer transcript.
+   */
+  follow(start: (onNew: (u: Update[]) => void, onEnd: () => void) => (() => void) | null): boolean {
+    if (this.importedAt === undefined || this.appTurns > 0 || this.running || this.disposed) return false
+    const was = this.following
+    this.following = null
+    was?.()
+    let stop: (() => void) | null = null
+    stop = start((us) => {
+      if (!stop || this.following !== stop) return
+      // Kept as the transcript has them, as the imported part is.
+      for (const u of us) { this.record(u, false); this.host.update(this.id, u) }
+      this.touch()
+      this.saveSoon()
+    }, () => { if (stop && this.following === stop) this.unfollow() })
+    this.following = stop
+    if (!was && stop) this.host.following?.(this.id, true)
+    if (was && !stop) this.host.following?.(this.id, false)
+    return stop !== null
+  }
+
+  /** Stops following the terminal session: the chat goes on through the agent's adapter. */
+  unfollow(): void {
+    const stop = this.following
+    if (!stop) return
+    this.following = null
+    stop()
+    this.flushSave()
+    this.host.following?.(this.id, false)
   }
 
   /** The hub id, once registered. */
@@ -269,6 +319,8 @@ export class AgentChat {
 
   /** The human's prompt, passed on as it is. */
   prompt(blocks: ContentBlock[]): Promise<string> {
+    // Writing here takes the chat over from the terminal.
+    this.unfollow()
     const cancels = this.cancels
     return this.queue(async () => {
       const text = textOf(blocks)
@@ -284,7 +336,10 @@ export class AgentChat {
   /** Another agent's message: shown in the chat as its turn, and its answer goes back. */
   private deliver(text: string, from: string, hops: number): Promise<string> {
     if (this.disposed) return Promise.reject(new Error(`${this.hubName} stopped.`))
+    this.unfollow()
     return this.queue(async () => {
+      // A chat another agent started is named after that agent's message, as one of yours would be.
+      if (this.title === 'New chat' && text.trim()) this.title = titleFrom(withoutFromNote(text)) || this.title
       this.delivered = { hops, answer: '' }
       this.host.turn(this.id, 'start')
       const shown: Update = { sessionUpdate: 'user_message_chunk', content: { type: 'text', text }, _meta: { localcode: { from } } }
@@ -319,6 +374,10 @@ export class AgentChat {
   dispose(opts: { save: boolean } = { save: true }): void {
     if (this.disposed) return
     this.disposed = true
+    const stop = this.following
+    this.following = null
+    stop?.()
+    if (this.saveTimer) { clearTimeout(this.saveTimer); this.saveTimer = null }
     if (opts.save) this.save()
     if (this.presenceKey) this.presence.remove(this.presenceKey)
     releaseName(this.hubName)
@@ -471,9 +530,9 @@ export class AgentChat {
     }
   }
 
-  private record(u: Update): void {
+  private record(u: Update, merge = true): void {
     const prev = this.updates.at(-1)
-    if (prev && isChunk(u) && isChunk(prev) && prev.sessionUpdate === u.sessionUpdate) {
+    if (merge && prev && isChunk(u) && isChunk(prev) && prev.sessionUpdate === u.sessionUpdate) {
       const pc = prev.content as { type: 'text'; text: string }
       this.updates[this.updates.length - 1] = { ...prev, content: { type: 'text', text: pc.text + String((u.content as any).text ?? '') } }
     } else {
@@ -484,6 +543,20 @@ export class AgentChat {
   }
 
   private touch(): void { this.updatedAt = Date.now() }
+
+  /** A followed chat gets many small updates: they are written together. */
+  private saveSoon(): void {
+    if (this.saveTimer) return
+    this.saveTimer = setTimeout(() => { this.saveTimer = null; if (!this.disposed) this.save() }, FOLLOW_SAVE_MS)
+    this.saveTimer.unref?.()
+  }
+
+  private flushSave(): void {
+    if (!this.saveTimer) return
+    clearTimeout(this.saveTimer)
+    this.saveTimer = null
+    this.save()
+  }
 
   private save(): void {
     if (!this.stored && !this.updates.some((u) => u.sessionUpdate === 'user_message_chunk')) return

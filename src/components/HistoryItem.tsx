@@ -8,6 +8,7 @@ import { MarkdownText } from './MarkdownText'
 import { theme, modeColors, Mode, ICON, THREAD_BORDER } from '../shared/theme'
 import { useHitbox } from '../shared/mouse'
 import { mix, useGlow, useTween } from '../shared/anim'
+import { TodoRows, currentTodo, isTodoList, todoSummary, todosOf } from './TodoList'
 
 // ── The transcript thread ────────────────────────────────────────────────────
 //
@@ -100,6 +101,7 @@ export function estimateHeight(item: TranscriptItem, width: number): number {
   const w = Math.max(10, width - 3)
   const gap = gapBefore(msg, item.prevShown)
   if (isUserMessage(msg)) return gap + 1 + countLines(msg.content.slice(2), w)
+  if (isTodoList(msg)) return gap + 1 + todosOf(msg).length
   if (isDiffResult(msg)) {
     const m = msg.toolResult!.meta!
     return gap + 1 + Math.min(200,
@@ -295,6 +297,19 @@ const Entry: React.FC<{ item: TranscriptItem; mode: Mode; debugMode: boolean; wi
         <Knot glyph={ICON.you} color={modeColors[mode].accent} label="you" right={fmtTime(msg.timestamp)} lit={lit} />
         <Thread>
           <Text color={theme.textBright}>{msg.content.slice(2)}</Text>
+        </Thread>
+      </Box>
+    )
+  }
+
+  // The to-do list: the step in progress on the branch row, the checklist below.
+  if (isTodoList(msg)) {
+    const todos = todosOf(msg)
+    return (
+      <Box flexDirection="column">
+        <Branch verb="todos" target={currentTodo(todos)} summary={todoSummary(todos)} lit={lit} />
+        <Thread>
+          <TodoRows todos={todos} />
         </Thread>
       </Box>
     )

@@ -5,8 +5,10 @@ import { Box, Text, useApp, useInput, useStdout, measureElement, DOMElement } fr
 import { Footer } from "./components/Footer";
 import { Working } from "./components/Working";
 import { DiffView } from "./components/DiffView";
+import { HunkList, hunkListRows } from "./components/HunkList";
 import { ConnectPopup } from "./components/ConnectPopup";
 import { ModelPicker } from "./components/ModelPicker";
+import { RewindPicker } from "./components/RewindPicker";
 import { FilePicker } from "./components/FilePicker";
 import { InfoPopup, INFO_FRAME_ROWS } from "./components/InfoPopup";
 import { CommandPicker } from "./components/CommandPicker";
@@ -20,7 +22,7 @@ import { PromptEditor, promptEditorRows } from "./components/PromptEditor";
 import { Sidebar } from "./components/Sidebar";
 import { AgentRuntime } from "./agent/AgentRuntime";
 import { ConfigManager } from "./config/ConfigManager";
-import { LLMRouter } from "./llm/LLMRouter";
+import { LLMRouter, providerLabel } from "./llm/LLMRouter";
 import { AgentMessage, ToolCall, Attachment } from "./shared/types";
 import { BUILTIN_COMMANDS } from "./shared/constants";
 import { enabledSkills, reservedCommands } from "./skills/skills";
@@ -35,12 +37,32 @@ import { HitClip, refreshHover, setPanes, useHitbox, pointerLeave } from "./shar
 import { animationsOn, setAnimations, useColorTween, mix, useTween } from "./shared/anim";
 import { copyToClipboard } from "./shared/clipboard";
 import { prefs } from "./shared/settings";
+import { BELL, TurnBell } from "./shared/bell";
 import { discordPresence } from "./discord/DiscordPresence";
 import { lspInstallEvents, serverLabel } from "./lsp/installer";
 import { globalCommandRegistry } from "./plugins/registry.js";
 import { useSlashCommands, conversationFrom, type QueuedTask } from "./hooks/useSlashCommands";
 import { Presence } from "./hub/presence";
 import { loadInstructions } from "./agent/projectInstructions";
+import { ruleLabel } from "./security/permissionRules";
+import { isMcpTool, mcp } from "./mcp/manager";
+
+/** Trusting the folder does not cover an MCP server's tool: its card offers no "t". */
+const offersTrust = (c: { dangerous?: boolean; once?: boolean; toolCall: ToolCall }) => !c.dangerous && !c.once && !isMcpTool(c.toolCall.tool);
+
+/**
+ * What a card's "a always allow ..." names (the command, or the tool), cut to fit its one footer row
+ * next to the other keys; null when it does not fit at all (the key still works).
+ */
+function ruleHint(c: ConfirmRequest, width: number): string | null {
+  if (!c.rule || c.once || c.answer) return null;
+  const name = c.rule === c.toolCall.tool && isMcpTool(c.rule) ? "this tool" : ruleLabel(c.rule);
+  const others = `y allow   ${offersTrust(c) ? "t trust this folder   " : ""}n deny`;
+  // The frame shows its footer only with 6 columns to spare.
+  const room = Math.min(28, width - 6 - others.length - "a always allow    ".length);
+  if (room < Math.min(8, name.length)) return null;
+  return name.length > room ? `${name.slice(0, room - 1)}…` : name;
+}
 
 type AgentStatus = "idle" | "running" | "thinking" | "error";
 interface ConfirmRequest {
@@ -50,6 +72,8 @@ interface ConfirmRequest {
   dangerous?: boolean;
   /** Only allow and deny: no "trust this folder". */
   once?: boolean;
+  /** An allow rule the card offers ("a always allow npm test"). */
+  rule?: string;
   /** A foreign agent's request: answered here, not by the running turn. */
   answer?: (allowed: boolean) => void;
 }
@@ -82,6 +106,8 @@ const SPLASH_PANEL_WIDTH = 72;
 const LIVE_OUTPUT_LINES = 8;
 /** From this share of the context window on, the UI suggests /compact. */
 const CONTEXT_WARN = 0.8;
+/** Two esc presses this close together on an empty prompt open /rewind. */
+const ESC_TWICE_MS = 500;
 /** Prompt frame chrome: border + padding + the "▍ " mode marker. */
 const PROMPT_CHROME_COLS = 6;
 
@@ -94,13 +120,15 @@ const PROMPT_CHROME_COLS = 6;
 // editing is done by shared/lineEditor.
 export const App: React.FC<AppProps> = ({
   initialCommand,
-  cwd,
+  cwd: startCwd,
   resume,
   wheel,
   setMouse,
   onStatusChange,
 }) => {
   const { exit } = useApp();
+  // The folder the agent works in: /worktree moves it to a branch of its own and back.
+  const [cwd, setCwd] = useState(startCwd);
   const { stdout } = useStdout();
   const cm = ConfigManager.getInstance();
 
@@ -114,6 +142,12 @@ export const App: React.FC<AppProps> = ({
   // a moment after a card opens and ignore a held key (shared/keymap.ts).
   const cardShownRef = useRef<{ card: ConfirmRequest | null; at: number }>({ card: null, at: 0 });
   if (cardShownRef.current.card !== confirm) cardShownRef.current = { card: confirm, at: Date.now() };
+  // A change in several hunks: which ones the card takes, and the focused one. A new card takes them all.
+  const cardHunks = confirm?.diffPreview?.hunks;
+  const [hunkPickState, setHunkPick] = useState<{ card: ConfirmRequest | null; on: boolean[]; focus: number }>({ card: null, on: [], focus: 0 });
+  const hunkPick = hunkPickState.card === confirm
+    ? hunkPickState
+    : { card: confirm, on: (cardHunks ?? []).map(() => true), focus: 0 };
   const lastKeyRef = useRef({ ch: "", at: 0 });
   // Text and cursor are ONE state: Ink re-renders synchronously after every
   // single state change here, so two separate states would briefly show (and
@@ -139,6 +173,10 @@ export const App: React.FC<AppProps> = ({
   const [filePicker, setFilePicker] = useState(false);
   const [fileList, setFileList] = useState<string[]>([]);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  /** /rewind (or esc esc): your messages, to go back to one. */
+  const [rewindOpen, setRewindOpen] = useState(false);
+  /** The last esc on an empty prompt, so a second one soon after opens /rewind. */
+  const lastEscRef = useRef(0);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [mode, setMode] = useState<Mode>(() =>
     cm.get().debugMode ? "debug" : "build"
@@ -197,6 +235,8 @@ export const App: React.FC<AppProps> = ({
     messages,
     convHistory,
     debugMode: mode === "debug",
+    contextTokens,
+    contextLimit,
   });
   s.current = {
     agentStatus,
@@ -208,6 +248,8 @@ export const App: React.FC<AppProps> = ({
     messages,
     convHistory,
     debugMode: mode === "debug",
+    contextTokens,
+    contextLimit,
   };
 
   const config = cm.get();
@@ -252,6 +294,13 @@ export const App: React.FC<AppProps> = ({
       ? getSuggestion(inputValue, history)
       : "";
   const isRunning = agentStatus === "thinking" || agentStatus === "running";
+
+  // The terminal bell when a task is done or a permission question waits (setting "bell").
+  const bellRef = useRef<TurnBell | null>(null);
+  bellRef.current ??= new TurnBell({ ring: () => stdout.write(BELL), enabled: () => prefs(cm.get()).bell });
+  useEffect(() => bellRef.current?.update(isRunning, !!confirm), [isRunning, confirm]);
+  // The folder's MCP servers start with the session (a project's own only once allowed).
+  useEffect(() => { mcp.ensure(cwd); }, [cwd]);
   // Instruction files can be created or edited between tasks — look again after each one.
   useEffect(() => {
     if (!isRunning) setRules(loadInstructions(cwd).sources);
@@ -259,7 +308,7 @@ export const App: React.FC<AppProps> = ({
 
   // Exactly one mode owns the keyboard — see shared/keymap.ts.
   const uiMode = resolveUiMode({
-    popupOpen: connectPopup || modelPicker || filePicker || paletteOpen || settingsOpen,
+    popupOpen: connectPopup || modelPicker || filePicker || paletteOpen || settingsOpen || rewindOpen,
     helpOpen,
     infoOpen: !!infoPopup,
     confirmOpen: !!confirm,
@@ -502,8 +551,9 @@ export const App: React.FC<AppProps> = ({
     setEditorState(next);
   };
 
-  const { handleSubmit, cancelDelivered } = useSlashCommands({
+  const { handleSubmit, cancelDelivered, stopCompaction, rewindItems, rewindPreview, applyRewind } = useSlashCommands({
     cwd,
+    setCwd,
     exit,
     addMsg,
     showInfo,
@@ -532,6 +582,7 @@ export const App: React.FC<AppProps> = ({
     setSettingsOpen,
     setHelpOpen,
     copyText,
+    setRewindOpen,
     s,
     agentRef,
     taskQueueRef,
@@ -633,13 +684,16 @@ export const App: React.FC<AppProps> = ({
     (updateInfo ? 1 : 0) + (showHeader ? 2 : 0) + 1 /* gap */ + promptRows + 1 /* footer */;
 
   // Approval dialog: never more than half the screen, so the transcript stays visible.
-  const confirmDiffRows = confirm?.diffPreview
+  const confirmDiffRows = cardHunks
+    ? hunkListRows(cardHunks) + 1 /* key hint */ + ROWS_DIFF_HEADER
+    : confirm?.diffPreview
     ? confirm.diffPreview.contextBefore.length +
       confirm.diffPreview.oldLines.length +
       confirm.diffPreview.newLines.length +
       confirm.diffPreview.contextAfter.length +
       ROWS_DIFF_HEADER
     : 0;
+  const cardRuleHint = confirm ? ruleHint(confirm, contentW) : null;
   const confirmRows = confirm
     ? Math.min(
         ROWS_CONFIRM_CHROME + (confirm.dangerous ? 1 : 0) + confirmDiffRows,
@@ -808,8 +862,11 @@ export const App: React.FC<AppProps> = ({
 
   /** Stop the running agent (ctrl+c, or a click on "ctrl+c stop"). */
   const abortRun = () => {
-    if (!agentRef.current) return false;
-    agentRef.current.abort();
+    // An automatic compaction before the turn stops too, and the prompt with it.
+    const compacting = stopCompaction();
+    if (!agentRef.current && !compacting) return false;
+    bellRef.current?.cancel();
+    agentRef.current?.abort();
     agentRef.current = null;
     cancelDelivered();
     taskQueueRef.current = [];
@@ -918,12 +975,21 @@ export const App: React.FC<AppProps> = ({
     if (id === "model") {
       setSettingsOpen(false);
       handleSubmit("/model");
+    } else if (id === "permissions") {
+      setSettingsOpen(false);
+      handleSubmit("/permissions");
     } else if (id === "trusted") {
       setSettingsOpen(false);
       handleSubmit("/trust");
     } else if (id === "rules") {
       setSettingsOpen(false);
       handleSubmit(rules.length ? "/rules" : "/init");
+    } else if (id === "hooks") {
+      setSettingsOpen(false);
+      handleSubmit("/hooks");
+    } else if (id === "mcp") {
+      setSettingsOpen(false);
+      handleSubmit("/mcp");
     }
   };
 
@@ -944,6 +1010,7 @@ export const App: React.FC<AppProps> = ({
           setFilePicker(false);
           setPaletteOpen(false);
           setSettingsOpen(false);
+          setRewindOpen(false);
           return;
         case "help":
           setHelpOpen(false);
@@ -994,20 +1061,34 @@ export const App: React.FC<AppProps> = ({
 
       case "confirm": {
         const act = cardKey(now, cardShownRef.current.at, repeat);
-        if (act === "ignore") return;
+        // Moving between hunks may repeat while an arrow is held.
+        const hunkMove = !!cardHunks && (key.upArrow || key.downArrow);
+        if (act === "ignore" && !hunkMove) return;
         if (act === "prompt") {
           // The card just opened: this key was typed for the prompt. Enter sends nothing while the card is up.
           const typed = editKey(editorRef.current, ch, key, Math.max(1, editorW - 1));
           if (typed.kind === "edit") applyEdit(typed.state);
           return;
         }
-        const answer = (allowed: boolean, trust: boolean) => {
+        // Several hunks: arrows move between them, space takes or leaves the focused one.
+        if (cardHunks) {
+          const last = cardHunks.length - 1;
+          if (key.upArrow) return setHunkPick({ ...hunkPick, focus: Math.max(0, hunkPick.focus - 1) });
+          if (key.downArrow) return setHunkPick({ ...hunkPick, focus: Math.min(last, hunkPick.focus + 1) });
+          if (ch === " ") return setHunkPick({ ...hunkPick, on: hunkPick.on.map((v, i) => (i === hunkPick.focus ? !v : v)) });
+        }
+        const rejected = cardHunks ? hunkPick.on.flatMap((v, i) => (v ? [] : [i])) : [];
+        // Every hunk left out: nothing to allow (n denies).
+        if (cardHunks && rejected.length === cardHunks.length && /^[yYtTaA]$/.test(ch)) return;
+        const answer = (allowed: boolean, trust: boolean, rule = false) => {
           if (confirm?.answer) confirm.answer(allowed);
-          else agentRef.current?.confirm(allowed, trust);
+          else if (allowed && rejected.length) agentRef.current?.confirm(allowed, trust, rule, rejected);
+          else agentRef.current?.confirm(allowed, trust, rule);
           setConfirm(null);
         };
         if (ch === "y" || ch === "Y") answer(true, false);
-        else if ((ch === "t" || ch === "T") && !confirm?.once) answer(true, true);
+        else if ((ch === "t" || ch === "T") && confirm && !confirm.once && !isMcpTool(confirm.toolCall.tool)) answer(true, true);
+        else if ((ch === "a" || ch === "A") && confirm?.rule && !confirm.once && !confirm.answer) answer(true, false, true);
         else if (ch === "n" || ch === "N" || key.escape) answer(false, false);
         return;
       }
@@ -1071,7 +1152,11 @@ export const App: React.FC<AppProps> = ({
           return;
         }
         if (key.escape) {
-          if (inputValue === "" && safeOffset > 0) scrollTo(0);
+          // esc esc on an empty prompt: go back to one of your messages (/rewind).
+          const twice = inputValue === "" && now - lastEscRef.current < ESC_TWICE_MS;
+          lastEscRef.current = inputValue === "" && !twice ? now : 0;
+          if (twice && !isRunning) setRewindOpen(true);
+          else if (inputValue === "" && safeOffset > 0) scrollTo(0);
           else clearInput();
           return;
         }
@@ -1121,10 +1206,7 @@ export const App: React.FC<AppProps> = ({
   });
 
   const projectLabel = basename(cwd) + (branch ? `:${branch}` : "");
-  const providerName =
-    ({ lmstudio: "LM Studio", ollama: "Ollama", openai: "OpenAI", claude: "Anthropic", openrouter: "OpenRouter" } as Record<string, string>)[
-      llm.provider
-    ] ?? llm.provider;
+  const providerName = providerLabel(llm.provider);
 
   // When the current run started, for the elapsed time on the working line.
   const runStartRef = useRef(0);
@@ -1490,11 +1572,7 @@ export const App: React.FC<AppProps> = ({
                 maxRows={overlayRows}
                 commands={allSlashCmds}
                 sessions={cm.listSessions()}
-                loadModels={() =>
-                  llm.provider === "ollama"
-                    ? LLMRouter.getOllamaProvider().listModels(llm.baseURL)
-                    : LLMRouter.getLMStudioProvider().listModels(llm.baseURL)
-                }
+                loadModels={() => LLMRouter.listModels(llm)}
                 loadFiles={() => listCwdFiles(cwd)}
                 currentModel={llm.model}
                 onPick={onPalettePick}
@@ -1529,10 +1607,16 @@ export const App: React.FC<AppProps> = ({
               footer={[
                 { text: "y", color: theme.textBright },
                 { text: " allow   ", color: theme.textMuted },
-                ...(!confirm.dangerous && !confirm.once
+                ...(offersTrust(confirm)
                   ? [
                       { text: "t", color: theme.textBright },
                       { text: " trust this folder   ", color: theme.textMuted },
+                    ]
+                  : []),
+                ...(cardRuleHint
+                  ? [
+                      { text: "a", color: theme.textBright },
+                      { text: ` always allow ${cardRuleHint}   `, color: theme.textMuted },
                     ]
                   : []),
                 { text: "n", color: theme.textBright },
@@ -1543,7 +1627,24 @@ export const App: React.FC<AppProps> = ({
                 {/* Paths inside the project read relative, as everywhere else. */}
                 {confirm.reason.split(cwd + (cwd.endsWith("\\") || cwd.endsWith("/") ? "" : sep)).join("")}
               </Text>
-              {confirm.diffPreview && (
+              {cardHunks && (
+                <Box marginTop={1} flexDirection="column" flexShrink={0}>
+                  <HunkList hunks={cardHunks} on={hunkPick.on} focus={hunkPick.focus} maxLines={confirmDiffMaxLines - 1} />
+                  <Text wrap="truncate-end">
+                    <Text color={theme.textBright}>space</Text>
+                    <Text color={theme.textMuted}> take or leave   </Text>
+                    <Text color={theme.textBright}>{ICON.upDown}</Text>
+                    <Text color={theme.textMuted}> change   </Text>
+                    {(() => {
+                      const taken = hunkPick.on.filter(Boolean).length;
+                      return taken === 0
+                        ? <Text color={theme.warn}>no change taken, n denies</Text>
+                        : <Text color={theme.textDim}>{taken} of {cardHunks.length} changes</Text>;
+                    })()}
+                  </Text>
+                </Box>
+              )}
+              {confirm.diffPreview && !cardHunks && (
                 <Box marginTop={1}>
                   <DiffView
                     filePath={confirm.diffPreview.filePath}
@@ -1585,6 +1686,18 @@ export const App: React.FC<AppProps> = ({
               setModelForMode(model);
             }}
             onCancel={() => setModelPicker(false)}
+          />
+        )}
+        {rewindOpen && (
+          <RewindPicker
+            width={contentW}
+            items={rewindItems()}
+            preview={rewindPreview}
+            onApply={(id, how, overwrite) => {
+              setRewindOpen(false);
+              applyRewind(id, how, overwrite);
+            }}
+            onCancel={() => setRewindOpen(false)}
           />
         )}
         {filePicker && (

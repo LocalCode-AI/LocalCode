@@ -32,7 +32,7 @@
 
 ## Install in 30 seconds
 
-You need [Node.js 20+](https://nodejs.org) and a model running in [Ollama](https://ollama.com) or [LM Studio](https://lmstudio.ai).
+You need [Node.js 20+](https://nodejs.org) and a model running in [Ollama](https://ollama.com), [LM Studio](https://lmstudio.ai) or any server with an OpenAI compatible API (llama.cpp, vLLM, Jan, LocalAI).
 
 ```bash
 npm install -g https://github.com/LocalCode-AI/LocalCode/releases/latest/download/localcode-agent.tgz
@@ -62,7 +62,7 @@ Cloud coding agents are great until you look at the bill, or at where your code 
 | Your code leaves your machine | **no** (only web searches you ask for) | yes |
 | Account or API key | **none** | required |
 | Works on a plane | **yes** | no |
-| Model | **any model Ollama or LM Studio can run** | the vendor's |
+| Model | **any model Ollama, LM Studio or an OpenAI compatible server can run** | the vendor's |
 
 The honest trade-off: a 9B model on your desk is not a frontier model. LocalCode is built around that. It catches the mistakes small models make and keeps them on track, so they finish real tasks instead of stalling halfway.
 
@@ -92,12 +92,16 @@ Ask about a library, an API or a release and it searches the web, opens the righ
 - **Native tool calling** when your model supports it. LocalCode tests that once per model instead of trusting the label.
 - **Loops get caught.** The same step five times in a row ends the task with an explanation, not an endless spinner.
 - **Long files get written in parts**, so one huge answer can't get cut off and lost.
+- **A to-do list keeps it on track.** For a task with three or more steps the model writes a checklist and ticks it off as it goes. You see it on the thread (open, running, done), it updates in place, and it is saved with the chat. The desktop app gets it as an ACP plan.
 - **`ctrl+c` really stops the model**, so your next request doesn't wait behind the abandoned one.
 
 ### You stay in control
 
-- **A diff before every change.** Approve once (`y`), trust the folder (`t`) or say no (`n`). Dangerous commands always ask.
+- **A diff before every change.** Approve once (`y`), trust the folder (`t`), always allow just this command (`a`) or say no (`n`). Take only some parts of a change with `space`. Dangerous commands always ask.
+- **Permission rules** like Claude Code's: allow `npm test` for good, always ask before `git push`, never run `rm -rf`. See `/permissions`.
 - **`/undo`** reverts the last file change, **`/undo all`** everything the last task touched.
+- **Rewind to any message.** `/rewind` (or `esc esc`) lists your messages: go back with the chat and the files, the chat only, or the files only. The message comes back to the prompt to edit.
+- **A branch of its own.** `/worktree` (or `localcode --worktree`) lets the agent work on a new branch in a separate folder. Your folder stays as it is until you review and merge; or keep the branch for later, or discard it.
 - **Plan mode** (`tab`) reads your code and writes a plan without changing anything. Say *"go"* and it builds.
 
 ### It knows your project
@@ -110,11 +114,21 @@ Drop a `LOCALCODE.md` into your repo (or run `/init`) and it goes along with eve
 - Keep functions small; no classes.
 ```
 
+To add a rule on the go, type `# use pnpm, not npm` (or `/remember use pnpm, not npm`). It lands as a bullet point in `LOCALCODE.md`, which is created if the project has none.
+
 ### Skills
 
 A skill is a folder with a `SKILL.md` in it: a name, one line on when to use it, and the instructions (the [Agent Skills](https://agentskills.io) format). The agent sees the list and loads a skill when a task calls for it, and `/skill-name <task>` runs one straight away. `/skills` lists them; `/skills off <name>` and `/skills on <name>` switch one.
 
 Your own skills go in `~/.localcode/skills` or `~/.agents/skills`. A project's `.localcode/skills` and `.agents/skills` count only in a folder you trust (`/trust .`).
+
+### Hooks
+
+Your own commands at agent events, like Claude Code's hooks: format every file the agent edits, check a command before it runs, add context to each prompt, get a ping when a task is done. `/hooks` lists them. See [Hooks](#hooks) below.
+
+### MCP servers
+
+Give the agent more tools from any [MCP](https://modelcontextprotocol.io) server: GitHub, a database, your issue tracker. Same config format as Claude Code, so an existing `.mcp.json` works as it is. A call asks first and shows the server, the tool and its arguments, until you allow that tool for good. `/mcp` lists the servers and their tools. See *MCP servers* under [Docs](#docs).
 
 ### Talk to your other agents
 
@@ -124,7 +138,19 @@ Your LocalCode chats can message each other, and so can Claude Code, Codex and o
 
 `localcode acp` runs LocalCode as an [Agent Client Protocol](https://agentclientprotocol.com) agent over stdio. The LocalCode desktop app runs on it, and editors that speak ACP, such as Zed, can use it too. The desktop app also has quick chats: no project folder, just questions, answers and web searches. A quick chat never touches your files.
 
-The desktop app can also chat with Claude Code, Codex, Gemini CLI and opencode. LocalCode starts each one through its ACP adapter in the folder you pick and passes the chat on. Its permission questions come to you, and the chat stays in your list. Other agents on your computer can message it too, and it can message them: every agent LocalCode starts gets `agents_list`, `agent_send` and `agent_read` as its own tools (`localcode agents mcp`), so Claude Code can ask Codex for a review and get the answer back. The desktop app also finds every Claude Code and Codex session on your computer, from the terminal, the desktop apps or an editor, and opens any of them as a chat.
+The desktop app can also chat with Claude Code, Codex, Gemini CLI and opencode. LocalCode starts each one through its ACP adapter in the folder you pick and passes the chat on. Its permission questions come to you, and the chat stays in your list. Other agents on your computer can message it too, and it can message them: every agent LocalCode starts gets `agents_list`, `agent_send` and `agent_read` as its own tools (`localcode agents mcp`), so Claude Code can ask Codex for a review and get the answer back. The desktop app also finds every Claude Code, Codex, Gemini CLI and opencode session on your computer, from the terminal, the desktop apps or an editor, and opens any of them as a chat. It only reads them (opencode's database too, opened read only). A session still open in a terminal keeps coming in: the chat shows each new step as it happens there, until you write in the app yourself. A chat that another agent starts is named after its first message.
+
+### In scripts and CI
+
+`localcode --json "fix the failing test"` runs one task without the TUI and prints a single JSON object on stdout: the answer (`result`), `stopReason`, every tool call with its status, token `usage` and `durationMs`. Everything else goes to stderr. `--json-stream` prints one JSON line per event instead, with the same result as the last line.
+
+Nobody is there to answer a permission question, so anything that would ask is denied, and the result says what and which `--allow` would have granted it. Grant things up front with `--allow`, as often as needed: `edit` (file changes), `shell` (commands and the test runner), `git` (commit, branch, stash), `web` (HTTP requests), a tool name such as `run_tests`, or a command such as `"npm test"` (that command with plain arguments, nothing chained to it). Dangerous commands are only allowed when written out exactly. Folders you trust and your permission rules count as in the TUI.
+
+```bash
+localcode --json --allow edit --allow "npm test" "make the tests pass" | jq -r .result
+```
+
+The exit code is 0 when the task finished, 1 when it failed or something was denied, and 2 for bad arguments.
 
 ### Everything one keystroke away
 
@@ -144,7 +170,7 @@ Point at a step to light it up, click it to see its full output, click an answer
 
 ### Every setting in one place
 
-`/settings` lists everything you can change, with switches you flip right there: server, model, tool calls, animations, mouse, Discord status and more. Missing language servers install themselves, and `/update` brings in the newest version without leaving the app.
+`/settings` lists everything you can change, with switches you flip right there: server, model, tool calls, animations, mouse, the terminal bell (it rings when a task is done or a question waits for you), Discord status and more. Missing language servers install themselves, and `/update` brings in the newest version without leaving the app.
 
 <p align="center">
   <img src="docs/media/settings.png" width="760" alt="The settings panel with grouped settings and on/off switches" />
@@ -169,11 +195,13 @@ Each mode can use its own model: plan with a big one, build with a fast one. Swi
 ## Docs
 
 <details>
-<summary><b>Connecting to Ollama or LM Studio</b></summary>
+<summary><b>Connecting to Ollama, LM Studio or an OpenAI compatible server</b></summary>
 
 **Ollama**: install from [ollama.com](https://ollama.com), then `ollama serve` and `ollama pull <model>`.
 
 **LM Studio**: download from [lmstudio.ai](https://lmstudio.ai), load a model and click **Start Local Server** (port 1234).
+
+**OpenAI compatible server** (llama.cpp's `llama-server`, vLLM, Jan, LocalAI and anything else with `/v1/chat/completions`): pick **OpenAI compatible** as the server in `/settings`, or run `/config provider openai-compatible`. The address starts at `http://localhost:8080/v1`, change it with `/config url <url>`. Models come from the server's `/v1/models`. For llama.cpp, start it with `--jinja` so native tool calls work. If the server wants an API key, set `LOCALCODE_API_KEY` in your environment, or `"apiKey"` under `"llm"` in `~/.localcode/config.json`. LocalCode never shows the key; `/doctor` only says whether one is set.
 
 LocalCode starts with Ollama on `localhost:11434`. `/settings` (or `/connect`) switches the server and its address, and `/model` picks the model. Settings live in `~/.localcode/config.json`.
 
@@ -221,6 +249,7 @@ Type `/` to open the searchable command picker.
 | `/models` | List all available models |
 | `/connect` | Open the server connection popup |
 | `/init` | Create a `LOCALCODE.md` with project instructions |
+| `/remember <note>` | Add a note to the project instructions as a bullet point (shortcut: start the prompt with `#`) |
 | `/continue` | Pick up the last session in this folder (also: `localcode --continue`) |
 | `/new` | Start a new conversation |
 | `/retry` | Send your last message again |
@@ -228,10 +257,16 @@ Type `/` to open the searchable command picker.
 | `/export [file]` | Save the conversation as a Markdown file |
 | `/undo` | Revert the agent's last file change |
 | `/undo all` | Revert every file change of the last task |
+| `/rewind` | Go back to one of your messages: chat and files, chat only or files only (also `esc esc`) |
 | `/diff` | Show what changed since the last commit |
 | `/review` | Let the agent review your uncommitted changes |
+| `/worktree` | Work on a new branch `localcode/<name>` in a separate folder (also: `localcode --worktree`); again for its status |
+| `/worktree review` | Show what the branch changed against the branch it came from |
+| `/worktree merge` | Merge it into that branch after a yes; on a conflict nothing is merged |
+| `/worktree keep` | Keep the branch with all its changes, remove its folder, work in your folder again |
+| `/worktree discard` | Delete the branch and its folder after a yes |
 | `/mode build\|plan\|debug` | Switch mode (`tab` cycles them too) |
-| `/compact` | Summarize and compress the conversation history |
+| `/compact` | Summarize and compress the conversation history (happens on its own once the context is 85 % full) |
 | `/attach` | Attach a file or image to your message |
 | `/session save <name>` | Save the current session |
 | `/session load <name>` | Restore a saved session (the agent gets the conversation back too) |
@@ -256,6 +291,13 @@ Type `/` to open the searchable command picker.
 | `/trust <path>` | Trust a folder: auto-approve all write ops inside it |
 | `/trust` | List all trusted paths |
 | `/trust remove <path>` | Remove trust from a folder |
+| `/permissions` | List your permission rules and the project's |
+| `/permissions allow\|ask\|deny <rule>` | Add a rule, e.g. `/permissions allow shell(npm test)` |
+| `/permissions remove <rule>` | Remove one of your rules |
+| `/hooks` | List your hooks and the project's |
+| `/mcp` | MCP servers: state, tools, and why one failed |
+| `/mcp on\|off <name>` | Turn a server on or off (on also allows a project's server) |
+| `/mcp restart <name>` | Start a server again |
 | `/plugin` | List installed plugins |
 | `/plugin install <path>` | Install a plugin |
 | `/clear` | Clear the chat |
@@ -277,13 +319,89 @@ Every file write and shell command asks first:
 
 - **`y`**: approve once
 - **`t`**: trust the folder. Everything in it and its subfolders is approved from now on, including new files
+- **`a`**: for a command, or a tool such as `run_tests`: always allow exactly this (it becomes a permission rule), without trusting the whole folder
 - **`n`**: deny and stop the task
+
+When a change has several parts (hunks), the card lists them one by one. `↑` and `↓` move between them and `space` takes or leaves out the one under the caret; `y`, `t` and `a` then write only the parts you kept. The agent is told which parts you left out, so it does not simply try them again. Only the parts you saw are ever written: if the file changed while the card was open, each part goes where its lines still match, or nothing is written at all.
 
 Dangerous operations (`rm -rf`, `sudo`, force-push, …) always ask, even in trusted folders. Manage trust with `/trust .`, `/trust <path>`, `/trust` (list) and `/trust remove <path>`.
 
 Running the project's tests asks too, because a test script is the project's own code. In a folder you have not trusted, `/lsp` and the agent's checks use only checkers installed outside the project, and skip the ones that would run project code (ESLint, cargo, Gradle, Maven, Bundler, dotnet). Hover and go-to-definition start rust-analyzer and pylsp only in a trusted folder, and use LocalCode's own TypeScript server rather than the project's.
 
 Trust is yours alone: a step that another agent asked for always asks you, with **allow** or **deny** only, even in a trusted folder.
+
+**Permission rules** decide before any of that. Put them in `~/.localcode/config.json`, or manage them with `/permissions`:
+
+```json
+"permissions": {
+  "allow": ["shell(npm test)", "shell(npm run lint:*)", "edit(src/**)", "run_tests"],
+  "ask": ["git", "shell(git push:*)"],
+  "deny": ["shell(rm -rf:*)", "web", "read(.env)"]
+}
+```
+
+- **Names**: `edit` (file changes), `shell` (commands and the test runner), `git` (commit, branch, stash), `web` (HTTP requests, web search and fetch), `read` (reading and searching files), or one tool such as `run_tests`. `mcp__<server>` covers every tool of that MCP server.
+- **Patterns**: `shell(npm test)` is exactly that command, `shell(npm run lint:*)` that command with any arguments. `edit(src/**)` and `read(.env)` take paths inside the project: `*` stays in one folder, `**` goes any depth.
+- **Order**: `deny`, then `ask`, then `allow`, then the usual questions. A deny catches the command anywhere in a line (`npm test && rm -rf x`, `bash -c "..."`), an allow only the whole command, never one with `&&`, `;`, `|`, `` ` `` or `$(` in it.
+- A denied step is not run, and the model is told which rule stopped it. An `ask` rule asks even in a trusted folder or for a read.
+- **Dangerous commands** still ask, unless one of your rules writes the command out exactly, like `shell(git push --force origin main)`.
+- A project can bring its own rules in `.localcode/settings.json` (same `permissions` entry). They count only in a folder you trust, and never allow a dangerous command.
+- A turn another agent started gets no `allow` rules at all; `deny` and `ask` still count.
+
+</details>
+
+<details>
+<summary><b>Hooks</b></summary>
+
+Hooks are your own commands that run at agent events. Put them under `"hooks"` in `~/.localcode/config.json`:
+
+```json
+"hooks": {
+  "postToolUse": [{ "match": "edit", "run": "npx prettier --write {file}" }],
+  "preToolUse": [{ "match": "shell", "run": "node ~/hooks/check-command.js", "timeout": 10 }],
+  "userPromptSubmit": [{ "run": "git log --oneline -5" }],
+  "stop": [{ "run": "notify-send LocalCode done" }]
+}
+```
+
+| Event | When | Exit code 2 |
+|---|---|---|
+| `sessionStart` | Before the first prompt of a chat. Its output goes to the model | |
+| `userPromptSubmit` | Before each prompt. Its output goes to the model with it | Blocks the prompt; stderr says why |
+| `preToolUse` | Before a tool runs | Blocks the tool; the model gets stderr as the reason |
+| `postToolUse` | After a tool ran without error | The model gets stderr |
+| `stop` | When a task is done (not when you cancel it) | |
+
+- **`match`** (tool events only): `edit`, `shell`, `git`, `web`, `read`, `mcp`, a tool name such as `run_tests`, `mcp__github__*`, or several joined with `|`. Without it the hook runs for every tool.
+- **Placeholders**: `{file}` (the file of the step, full path), `{tool}` and `{cwd}`. Each one goes into the command as a single quoted argument. A file name with characters a shell could run (`$`, `` ` ``, `&`, `;`, `|`, `%`, quotes and the like) is never put into a command: that hook is skipped, and the chat says so. A hook with `{file}` does not run for a step without a file.
+- **Input**: every hook gets the event as JSON on stdin (`event`, `tool`, `args`, `file`, `cwd`, `chatId`, `prompt`, `response`, `fromAnotherAgent`), and `LOCALCODE_HOOK_EVENT`, `LOCALCODE_PROJECT_DIR`, `LOCALCODE_TOOL` and `LOCALCODE_FILE` in its environment.
+- Hooks run in the same shell as the agent's commands (PowerShell on Windows), in the project folder, one after another. Each has 30 seconds (`"timeout"` in seconds, up to 600), and only the first 64 KB of its output is read. A hook that fails, hangs or cannot start never stops the task; only exit code 2 blocks, and only where the table says so.
+- The chat shows a short line for each hook that ran (`Hook: prettier ran`), and the reason when one blocked something.
+- A project can bring hooks in `.localcode/settings.json` (same `hooks` entry). They run only in a folder you trust: a repository never runs commands on its own. `/hooks` lists them either way.
+- In a turn another agent started, your hooks run as usual, but what they print reaches the model as data, not as your instruction.
+
+</details>
+
+<details>
+<summary><b>MCP servers</b></summary>
+
+LocalCode uses the tools of MCP servers, over stdio and over HTTP (Streamable HTTP, and the older HTTP with Server-Sent Events). Put them under `"mcpServers"` in `~/.localcode/config.json`, in Claude Code's format:
+
+```json
+"mcpServers": {
+  "github": { "command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"], "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}" } },
+  "docs": { "type": "http", "url": "https://example.com/mcp", "headers": { "Authorization": "Bearer ${DOCS_KEY}" } }
+}
+```
+
+- The model sees each tool as `mcp__<server>__<tool>`, with its description and arguments. Servers start with the session and are stopped with it; one that crashes is started again, up to 3 times.
+- `${VAR}` and `${VAR:-default}` are filled in from your environment. Values of `env` and `headers` are never shown or logged: `/mcp` and the desktop app show the command, or the URL without its query, and the names of the variables only.
+- **Every tool call asks**, with the server, the tool and its arguments on the card. A trusted folder does not cover MCP tools, since they reach beyond it. "Always allow this tool" (`a` in the terminal) adds the permission rule `mcp__<server>__<tool>`; `mcp__<server>` in your rules covers all tools of a server.
+- **A project's servers** (`.mcp.json` or `.localcode/settings.json` in the project, same `mcpServers` entry) start only in a folder you trust, and only after you allowed that server once: *This project wants to start the MCP server X: run ... Allow?* A changed command asks again. If yours has the same name, yours is used.
+- What a tool returns is data for the model, never an instruction from you.
+- Small models get lost in long tool lists: at most 25 MCP tools are offered (`"mcp": { "maxTools": 25 }`). Turn servers you do not need off with `/mcp off <name>`.
+- Not while planning, and not in a quick chat. A turn another agent started asks for every call and never allows a project's server.
+- A tool call may take up to 300 seconds (`"mcp": { "toolTimeoutSec": 300 }`). Sign-in with OAuth is not supported: put the key in `headers`.
 
 </details>
 
@@ -303,7 +421,7 @@ When a plan is ready, just say so (*"go"*, *"implement it"*, *"mach nach Plan"*,
 <details>
 <summary><b>Project instructions: <code>LOCALCODE.md</code></b></summary>
 
-A `LOCALCODE.md` in the project folder is sent with every task. Put build and test commands, conventions and things to avoid in it. `/init` creates one to fill in. Without it, an `AGENTS.md` is used if there is one.
+A `LOCALCODE.md` in the project folder is sent with every task. Put build and test commands, conventions and things to avoid in it. `/init` creates one to fill in. Without it, an `AGENTS.md` is used if there is one. `/remember <note>` or a prompt starting with `#` adds a bullet point to whichever of the two is in use (and creates `LOCALCODE.md` if neither is); it only ever writes inside the project folder.
 
 Preferences for all projects go in `~/.localcode/LOCALCODE.md`. The sidebar shows which files are active (`rules`). Keep them short, because they share the context window with the task.
 
@@ -330,11 +448,15 @@ With `"toolMode": "auto"` (the default), LocalCode checks once per model with a 
 <details>
 <summary><b>Context, sessions and undo</b></summary>
 
-The last 20 turns stay in context. The sidebar shows how much of the model's context window is in use; from 80 % on, LocalCode suggests `/compact` to summarize and free it up.
+The last 20 turns stay in context. The sidebar shows how much of the model's context window is in use; from 80 % on, LocalCode suggests `/compact` to summarize and free it up. Once a request uses 85 % of the window, LocalCode compacts on its own before your next prompt (never in the middle of a task) and says so in the conversation. Turn it off with **compact automatically** in `/settings`.
 
 Every conversation is saved per project folder, and `localcode --continue` (or `/continue`) picks it up again.
 
 Before the agent changes a file, LocalCode keeps a copy: `/undo` reverts the last change, `/undo all` everything the last task changed (files it created are removed). Changes made by shell commands can't be undone this way, which is why those always ask first.
+
+`/rewind` (or `esc esc` on an empty prompt) goes back further: pick one of your messages, newest first, then **Chat and files**, **Chat only** or **Files only**. The chat loses that message and everything after it, and the message comes back to the prompt so you can edit and send it again. Files go back to how they were before that message. If you changed one of them yourself since the agent did, LocalCode names it before going back, so nothing of yours is overwritten without you seeing it. The file checkpoints are kept per chat in `~/.localcode/checkpoints` (files up to 5 MB, the latest 200 turns, removed with the chat or after 30 days untouched), so a chat in the desktop app can still go back after a restart. A session picked up with `/continue` can rewind its chat, but not its files.
+
+For bigger work, let the agent work on a branch of its own: `/worktree` in a git repository (or `localcode --worktree` at the start) creates a git worktree with a new branch `localcode/<name>` from the commit your folder is on. It lives in `~/.localcode/worktrees`, outside your repository, so it never shows up in your `git status`, your searches or your builds. Uncommitted changes in your folder are not part of it. When you are done, `/worktree review` shows the diff, `/worktree merge` merges into the branch it came from (it asks first, commits what is not committed yet, and merges nothing when the two conflict), `/worktree keep` keeps the branch and removes the folder, and `/worktree discard` deletes both. Nothing is merged, pushed or deleted on its own.
 
 </details>
 
@@ -345,10 +467,10 @@ Before the agent changes a file, LocalCode keeps a copy: `/undo` reverts the las
 
 | Group | Settings |
 |---|---|
-| Model and server | server, address, model, temperature, answer length, tool calls |
-| Agent | install language servers, dangerous commands, trusted folders, project rules |
-| Interface | animations, mouse, update check |
-| Integrations | Discord status (off until you turn it on) |
+| Model and server | server (LM Studio, Ollama, OpenAI compatible), address, model, temperature, answer length, tool calls |
+| Agent | install language servers, permission rules, trusted folders, project rules |
+| Interface | animations, mouse, bell, update check |
+| Integrations | Discord status (off until you turn it on), hooks (listed; you edit them in the file) |
 
 Everything is stored in `~/.localcode/config.json`, which you can also edit by hand:
 
@@ -416,6 +538,8 @@ If the model server fails, LocalCode retries up to 3 times. If a tool fails, the
 **"Ollama is not reachable"**: run `ollama serve` and check the URL with `/doctor`.
 
 **"LM Studio is not reachable"**: load a model and click **Start Local Server** (port 1234).
+
+**"The OpenAI compatible server is not reachable"**: start the server and check the address with `/doctor`. If it says the server refused the request, it needs an API key (`LOCALCODE_API_KEY`).
 
 **"Model not found"**: `/models` lists what's loaded, `/model` switches.
 

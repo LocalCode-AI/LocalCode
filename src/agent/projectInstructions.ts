@@ -9,7 +9,7 @@ import { localcodeHome } from '../shared/home'
 
 export const PROJECT_FILES = ['LOCALCODE.md', 'AGENTS.md']
 /** Long files are cut: they share the context window with the task. */
-const MAX_CHARS = 12_000
+export const MAX_CHARS = 12_000
 
 export interface Instructions {
   /** Text for the system prompt; empty when there are none. */

@@ -10,14 +10,25 @@ import { expandSkillCommand, reservedCommands } from '../skills/skills'
 import { parseThinking } from '../shared/utils'
 import type { PermissionAsk } from '../hub/types'
 import { newChatId, saveChat, type ChatKind, type StoredChat } from './chatStore'
-import type { ChatEvent, ChatMode, DiffInfo, ErrorCode, PermissionChoice, StopReason } from './events'
+import { COMPACTED_NOTICE, modelCompactor, summaryMessage, type Compactor } from './compact'
+import type { ChatEvent, ChatMode, DiffInfo, ErrorCode, PermissionChoice, PlanEntry, StopReason } from './events'
+import { parseTodos } from '../agent/tools/todo'
+import { MCP_APPROVAL_TOOL } from '../mcp/manager'
+import { checkpoints } from '../agent/checkpoints'
+import { fileHistory } from '../agent/fileHistory'
+import {
+  historyFromTranscript, relativeOutcomes, relativePlans,
+  type RewindMode, type RewindPreview, type RewindResult, type RewindTarget, type TurnMark,
+} from './rewind'
+import { parseRejected } from '../agent/hunks'
 
 /** What ChatSession needs from AgentRuntime; tests pass a scripted fake. */
 export interface RuntimeLike extends NodeJS.EventEmitter {
   /** owner tags the run's file changes, so undo stays within this chat. */
   run(instruction: string, cwd: string, attachments: Attachment[], mode: ChatMode, history: Message[], owner?: string, opts?: RunOptions): Promise<void>
   abort(): void
-  confirm(approved: boolean, trustFolder?: boolean): void
+  /** rejectHunks: hunks of the permission's diff not to write. */
+  confirm(approved: boolean, trustFolder?: boolean, addRule?: boolean, rejectHunks?: number[]): void
   inject(message: string): void
 }
 
@@ -33,6 +44,11 @@ export interface ChatSessionOptions {
   createRuntime?: (toolPolicy: ToolPolicy) => RuntimeLike
   /** Save to the chat store 500 ms after the last change and on every turn end (default true). */
   persist?: boolean
+  /**
+   * Compacts a conversation that filled most of the context window before the
+   * next turn. Default: the model, when the autoCompact setting is on; null: never.
+   */
+  compactor?: Compactor | null
 }
 
 const HISTORY_LIMIT = 60
@@ -269,12 +285,14 @@ interface Turn {
   answer: AnswerFilter
   /** An earlier reply of this turn showed text: the next one starts a paragraph of its own. */
   gap: boolean
+  /** An automatic compaction before the run, so cancel() can stop it. */
+  compacting: AbortController | null
 }
 
 function lines(l?: string[]): string { return (l ?? []).join('\n') }
 
 function diffFromPreview(p: DiffPreview): DiffInfo {
-  return { path: p.filePath, oldText: lines(p.oldLines), newText: lines(p.newLines) }
+  return { path: p.filePath, oldText: lines(p.oldLines), newText: lines(p.newLines), ...(p.hunks ? { hunks: p.hunks } : {}) }
 }
 
 function diffFromResult(r: ToolResult): DiffInfo | undefined {
@@ -327,10 +345,17 @@ export class ChatSession extends EventEmitter {
   private toolIds = new Map<ToolCall, string>()
   private openTools: string[] = []
   private permissionId: string | null = null
+  /** How many hunks the waiting permission's diff offers (0: whole or nothing). */
+  private permissionHunks = 0
   /** Foreign agents' permission requests waiting for the human, by id. */
   private readonly asks = new Map<string, (allowed: boolean, note: string) => void>()
   private saveTimer: ReturnType<typeof setTimeout> | null = null
   private dirtySince = 0
+  private readonly compactor: Compactor | null
+  /** Where each user message began, for rewind (one per user event, in order). */
+  private marks: TurnMark[]
+  /** History messages dropped from the front since the chat started (or since the last compaction). */
+  private historyBase: number
 
   constructor(opts: ChatSessionOptions) {
     super()
@@ -355,10 +380,33 @@ export class ChatSession extends EventEmitter {
     this.toolSeq = lastToolSeq(this.transcript)
     this.createRuntime = opts.createRuntime ?? ((toolPolicy) => new AgentRuntime({ toolPolicy }))
     this.persist = opts.persist ?? true
+    this.compactor = opts.compactor === undefined ? modelCompactor : opts.compactor
+    this.historyBase = st?.historyBase ?? 0
+    // A chat saved before rewind: its messages can go back, with a history rebuilt and no files.
+    this.marks = st?.turns?.map((m) => ({ ...m }))
+      ?? this.transcript.flatMap((e, t) => (e.kind === 'user' ? [{ t, h: -1, f: null }] : []))
+  }
+
+  /** Tokens the last request used (the latest usage), 0 after a compaction. */
+  get contextTokens(): number {
+    for (let i = this.transcript.length - 1; i >= 0; i--) {
+      const e = this.transcript[i]
+      if (e.kind === 'usage') return e.contextTokens
+    }
+    return 0
   }
 
   get busy(): boolean {
     return this.turn !== null
+  }
+
+  /** The chat's to-do list: the latest one the model wrote (saved with the transcript); null before any. */
+  get plan(): PlanEntry[] | null {
+    for (let i = this.transcript.length - 1; i >= 0; i--) {
+      const e = this.transcript[i]
+      if (e.kind === 'plan') return e.entries
+    }
+    return null
   }
 
   /** A permission prompt of the running turn waits for its answer. */
@@ -388,6 +436,7 @@ export class ChatSession extends EventEmitter {
     const turn = this.turn
     if (!turn) return
     turn.cancelled = true
+    turn.compacting?.abort()
     for (const job of this.queue.splice(0)) job.resolve('cancelled')
     const rt = turn.runtime
     if (rt) {
@@ -397,13 +446,23 @@ export class ChatSession extends EventEmitter {
     this.finish(turn, 'cancelled', '')
   }
 
-  answerPermission(id: string, choice: PermissionChoice): void {
+  /**
+   * `rejectHunks`: hunks of the permission's diff (its `hunks`) not to write.
+   * A list that does not fit them, or rejects them all, denies.
+   */
+  answerPermission(id: string, choice: PermissionChoice, rejectHunks?: unknown): void {
     // A foreign request is only ever allowed once, whatever the client offers.
     const ask = this.asks.get(id)
     if (ask) return ask(choice !== 'deny', choice === 'deny' ? 'Denied.' : 'Allowed.')
     const rt = this.turn?.runtime
     if (!rt || id !== this.permissionId) return
-    this.confirmLater(rt, choice !== 'deny', choice === 'always')
+    let reject: number[] | undefined
+    if (choice !== 'deny' && rejectHunks !== undefined) {
+      const valid = parseRejected(rejectHunks, this.permissionHunks)
+      if (!valid || (valid.length > 0 && valid.length === this.permissionHunks)) return this.confirmLater(rt, false, false)
+      if (valid.length) reject = valid
+    }
+    this.confirmLater(rt, choice !== 'deny', choice === 'always', choice === 'rule', reject)
   }
 
   /**
@@ -454,12 +513,28 @@ export class ChatSession extends EventEmitter {
   /** Replace the history the model sees (a compacted summary) and save it. */
   replaceHistory(messages: Message[]): void {
     this.history.splice(0, this.history.length, ...messages)
-    this.scheduleSave()
+    // The history from before the messages so far is gone: going back to one rebuilds it.
+    for (const m of this.marks) m.h = -1
+    this.historyBase = 0
+    // The context the last request used is gone with it (and a reload must not compact again).
+    this.emitEvent({ kind: 'usage', contextTokens: 0 })
   }
 
   /** Save now what is still waiting for its save timer. */
   flush(): void {
     if (this.saveTimer) this.save()
+  }
+
+  /**
+   * A code chat works in another folder from now on (its git worktree, or back
+   * in the project): only between turns. The note stays in the chat. Saved now.
+   */
+  moveTo(cwd: string, note?: string): boolean {
+    if (this.kind === 'chat' || this.turn) return false
+    this.cwd = cwd
+    if (note) this.emitEvent({ kind: 'notice', text: note })
+    this.save()
+    return true
   }
 
   /** The chat is gone (deleted): stop the turn and never save again. */
@@ -484,24 +559,91 @@ export class ChatSession extends EventEmitter {
       updatedAt: Date.now(),
       history: [...this.history],
       transcript: [...this.transcript],
+      turns: this.marks.map((m) => ({ ...m })),
+      historyBase: this.historyBase,
     }
+  }
+
+  // ── Rewind ────────────────────────────────────────────────────────────────
+
+  /** Your own messages, oldest first: what rewind can go back to. */
+  ownMessages(): RewindTarget[] {
+    const out: RewindTarget[] = []
+    for (const e of this.transcript) if (e.kind === 'user' && e.from === undefined) out.push({ turn: out.length, text: e.text })
+    return out
+  }
+
+  /** The transcript index of your message number `turn`, or -1. */
+  private ownIndex(turn: number): number {
+    if (!Number.isInteger(turn) || turn < 0) return -1
+    let n = 0
+    for (let i = 0; i < this.transcript.length; i++) {
+      const e = this.transcript[i]
+      if (e.kind === 'user' && e.from === undefined && n++ === turn) return i
+    }
+    return -1
+  }
+
+  private target(turn: number): { index: number; mark: TurnMark | undefined; text: string } {
+    const index = this.ownIndex(turn)
+    if (index < 0) throw new Error(`There is no message ${turn + 1} of yours in this chat.`)
+    const e = this.transcript[index] as Extract<ChatEvent, { kind: 'user' }>
+    return { index, mark: this.marks.find((m) => m.t === index), text: e.text }
+  }
+
+  /** What going back to your message `turn` would do, without doing it. */
+  previewRewind(turn: number): RewindPreview {
+    const { mark, text } = this.target(turn)
+    const f = this.kind === 'code' ? mark?.f ?? null : null
+    if (f === null) return { turn, text, files: [], incomplete: false, tracked: false }
+    const plan = fileHistory.plan(this.id, f)
+    return { turn, text, files: relativePlans(plan.files, this.cwd), incomplete: plan.incomplete, tracked: true }
+  }
+
+  /**
+   * Go back to before your message `turn`: the chat ('chat'), the files the
+   * agent changed since ('files'), or both ('all'). Files someone changed
+   * after the agent are kept unless `overwrite`. Not while a turn runs.
+   */
+  rewind(turn: number, mode: RewindMode, opts: { overwrite?: boolean } = {}): RewindResult {
+    if (this.turn) throw new Error('Stop the running task first.')
+    const { index, mark, text } = this.target(turn)
+    const f = this.kind === 'code' ? mark?.f ?? null : null
+    const result: RewindResult = { turn, text, mode, files: [], incomplete: false, tracked: f !== null }
+    if (mode !== 'chat' && f !== null) {
+      result.incomplete = fileHistory.plan(this.id, f).incomplete
+      result.files = relativeOutcomes(fileHistory.restore(this.id, f, opts), this.cwd)
+      // The undo steps of those turns would write old content again.
+      checkpoints.forget(this.id)
+    }
+    if (mode !== 'files') {
+      this.transcript.splice(index)
+      const keep = mark && mark.h >= 0 ? mark.h - this.historyBase : -1
+      if (keep >= 0 && keep <= this.history.length) this.history.splice(keep)
+      else this.history.splice(0, this.history.length, ...historyFromTranscript(this.transcript, HISTORY_LIMIT))
+      this.marks = this.marks.filter((m) => m.t < index)
+    }
+    this.save()
+    return result
   }
 
   /**
    * AgentRuntime starts waiting for the answer only after its permission
    * event returns, so an answer given inside that event would be lost.
    */
-  private confirmLater(rt: RuntimeLike, approved: boolean, trust: boolean): void {
+  private confirmLater(rt: RuntimeLike, approved: boolean, trust: boolean, rule = false, reject?: number[]): void {
     this.permissionId = null
+    this.permissionHunks = 0
     // Not a ChatEvent: only says the wait is over (the hub shows it).
     this.emit('state')
-    queueMicrotask(() => rt.confirm(approved, trust))
+    queueMicrotask(() => (reject ? rt.confirm(approved, trust, rule, reject) : rt.confirm(approved, trust, rule)))
   }
 
   private async start(job: Job): Promise<void> {
     const turn: Turn = {
       job, runtime: null, cancelled: false, errored: false, finished: false,
       startedAt: Date.now(), toolMsgs: [], splitter: new ThinkSplitter(), answer: new AnswerFilter(), gap: false,
+      compacting: null,
     }
     this.turn = turn
     try {
@@ -510,7 +652,7 @@ export class ChatSession extends EventEmitter {
       // Never leave the session busy because a turn could not start.
       if (!turn.finished) {
         turn.errored = true
-        this.emitEvent({ kind: 'error', message: String(err) })
+        this.emitEvent({ kind: 'error', message: err instanceof Error && err.message ? err.message : String(err) })
         this.finish(turn, 'error', '')
       }
     }
@@ -556,6 +698,11 @@ export class ChatSession extends EventEmitter {
       this.emitEvent({ kind: 'notice', text: SWITCH_NOTICE })
     }
 
+    // A conversation that filled most of the context window is summarized
+    // first: between turns, never in the middle of one.
+    await this.autoCompact(turn)
+    if (turn.finished) return
+
     if (chat) mkdirSync(this.cwd, { recursive: true })
     const runtime = this.createRuntime(chat ? 'web' : 'all')
     turn.runtime = runtime
@@ -566,6 +713,36 @@ export class ChatSession extends EventEmitter {
     if (!turn.finished) {
       this.endReply(turn)
       this.finish(turn, this.stopReason(turn, ''), '')
+    }
+  }
+
+  /** Compacts the history before this turn's run when the compactor says it is due. */
+  private async autoCompact(turn: Turn): Promise<void> {
+    const compactor = this.compactor
+    if (!compactor || this.history.length === 0) return
+    const due = await Promise.resolve(compactor.due(this.contextTokens, this.mode)).catch(() => false)
+    if (!due || turn.finished) return
+    const ctl = new AbortController()
+    turn.compacting = ctl
+    try {
+      const summary = await compactor.summarize([...this.history], this.mode, ctl.signal)
+      if (turn.finished) return
+      // An empty summary would make the agent forget everything: keep the history.
+      if (!summary) {
+        this.emitEvent({ kind: 'notice', text: 'Could not compact the conversation: the model returned no summary.' })
+        return
+      }
+      this.replaceHistory([summaryMessage(summary)])
+      // The summary is what this message began with: going back to it keeps the summary.
+      const own = this.marks.at(-1)
+      if (own) own.h = this.historyBase + this.history.length
+      this.emitEvent({ kind: 'notice', text: COMPACTED_NOTICE })
+    } catch (err) {
+      if (turn.finished) return
+      // The prompt still runs, on the full history.
+      this.emitEvent({ kind: 'notice', text: `Could not compact the conversation: ${(err as Error)?.message ?? String(err)}` })
+    } finally {
+      turn.compacting = null
     }
   }
 
@@ -620,23 +797,27 @@ export class ChatSession extends EventEmitter {
           : `Trying again after an error: ${detail}`,
       })
     })
-    on<[{ toolCall: ToolCall; reason: string; diffPreview?: DiffPreview; dangerous?: boolean; once?: boolean }]>(
+    on<[{ toolCall: ToolCall; reason: string; diffPreview?: DiffPreview; dangerous?: boolean; once?: boolean; rule?: string }]>(
       'confirm_required',
-      ({ toolCall, reason, diffPreview, dangerous, once }) => {
+      ({ toolCall, reason, diffPreview, dangerous, once, rule }) => {
         this.dropReply(turn)
         const id = this.newToolId(toolCall)
         this.permissionId = id
+        this.permissionHunks = diffPreview?.hunks?.length ?? 0
         this.emitEvent({
           kind: 'permission', id, tool: toolCall.tool, args: toolCall.arguments, reason,
           dangerous: !!dangerous,
           ...(diffPreview ? { diff: diffFromPreview(diffPreview) } : {}),
           ...(once ? { once: true as const } : {}),
+          ...(rule ? { rule } : {}),
         })
       },
     )
     on<[{ toolCall: ToolCall }]>('tool_call', ({ toolCall }) => {
       this.dropReply(turn)
       const id = this.toolIds.get(toolCall) ?? this.newToolId(toolCall)
+      // The to-do list shows as the list itself (from its result), not as a step.
+      if (toolCall.tool === 'todo_write') return
       this.emitEvent({ kind: 'tool_call', id, tool: toolCall.tool, args: toolCall.arguments })
     })
     on<[{ toolCall: ToolCall; chunk: string }]>('tool_output', ({ toolCall, chunk }) => {
@@ -650,10 +831,17 @@ export class ChatSession extends EventEmitter {
       const out = result.success
         ? (result.output || '').slice(0, TOOL_OUTPUT_LIMIT)
         : `error: ${result.error || 'unknown'}`
-      turn.toolMsgs.push(
+      // Starting a project's MCP server was the user's question, not a call of the model's.
+      if (toolCall.tool !== MCP_APPROVAL_TOOL) turn.toolMsgs.push(
         { role: 'assistant', content: JSON.stringify({ tool: toolCall.tool, arguments: toolCall.arguments }) },
         { role: 'user', content: `Tool "${toolCall.tool}" result:\n${out}` },
       )
+      if (toolCall.tool === 'todo_write') {
+        const parsed = result.success ? parseTodos(toolCall.arguments.todos) : null
+        if (parsed?.ok) return this.emitEvent({ kind: 'plan', entries: parsed.todos })
+        // A list the tool refused shows as a failed step, so the user sees why nothing changed.
+        this.emitEvent({ kind: 'tool_call', id, tool: toolCall.tool, args: toolCall.arguments })
+      }
       const diff = diffFromResult(result)
       // A command may print megabytes; the chat keeps what a client is sent.
       this.emitEvent({
@@ -685,7 +873,7 @@ export class ChatSession extends EventEmitter {
             ...turn.toolMsgs,
             { role: 'assistant', content: response },
           )
-          if (this.history.length > HISTORY_LIMIT) this.history.splice(0, this.history.length - HISTORY_LIMIT)
+          if (this.history.length > HISTORY_LIMIT) this.historyBase += this.history.splice(0, this.history.length - HISTORY_LIMIT).length
         }
         this.finish(turn, this.stopReason(turn, response), response || '', { tokenCount, tokensPerSec })
       },
@@ -731,6 +919,8 @@ export class ChatSession extends EventEmitter {
   }
 
   private emitEvent(e: ChatEvent): void {
+    // Each message remembers where it began, so rewind can go back to it.
+    if (e.kind === 'user') this.marks.push({ t: this.transcript.length, h: this.historyBase + this.history.length, f: fileHistory.nextSeq(this.id) })
     // Streams arrive in many small pieces; the transcript keeps one event per run of them.
     const last = this.transcript.at(-1)
     if (last && (e.kind === 'text' || e.kind === 'thought') && last.kind === e.kind) {

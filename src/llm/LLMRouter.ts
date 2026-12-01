@@ -1,9 +1,13 @@
 import { Message, LLMConfig, StreamResult, ToolSchema } from '../shared/types'
 import { OllamaProvider } from './providers/OllamaProvider'
 import { LMStudioProvider } from './providers/LMStudioProvider'
+import { OpenAICompatibleProvider } from './providers/OpenAICompatibleProvider'
+
+export { DEFAULT_URLS, providerLabel, unreachableHelp } from './providerInfo'
 
 const ollama   = new OllamaProvider()
 const lmstudio = new LMStudioProvider()
+const openaiCompatible = new OpenAICompatibleProvider()
 const toolSupport = new Map<string, Promise<boolean>>()
 /** The last context window each model reported, for callers that must not wait on the server. */
 const knownContext = new Map<string, number>()
@@ -25,8 +29,10 @@ export class LLMRouter {
         return ollama.stream(messages, config, onToken, signal, tools, onToolDelta)
       case 'lmstudio':
         return lmstudio.stream(messages, config, onToken, signal, tools, onToolDelta)
+      case 'openai-compatible':
+        return openaiCompatible.stream(messages, config, onToken, signal, tools, onToolDelta)
       default:
-        throw new Error(`Unknown provider: ${config.provider}. Use "ollama" or "lmstudio".`)
+        throw new Error(`Unknown provider: ${config.provider}. Use "ollama", "lmstudio" or "openai-compatible".`)
     }
   }
 
@@ -39,6 +45,9 @@ export class LLMRouter {
         break
       case 'lmstudio':
         n = await lmstudio.contextLength(config.model, config.baseURL)
+        break
+      case 'openai-compatible':
+        n = await openaiCompatible.contextLength(config.model, config.baseURL, config.apiKey)
         break
       default:
         return null
@@ -67,6 +76,7 @@ export class LLMRouter {
         const claims =
           config.provider === 'ollama' ? await ollama.supportsTools(config.model, config.baseURL)
           : config.provider === 'lmstudio' ? await lmstudio.supportsTools(config.model, config.baseURL)
+          : config.provider === 'openai-compatible' ? await openaiCompatible.supportsTools(config.model, config.baseURL)
           : false
         return claims && (await LLMRouter.probeTools(config))
       })()
@@ -102,6 +112,25 @@ export class LLMRouter {
     return override ? { ...config, model: override } : config
   }
 
+  /** The models the configured server offers; empty when it does not answer. */
+  static listModels(config: Pick<LLMConfig, 'provider' | 'baseURL' | 'apiKey'>): Promise<string[]> {
+    switch (config.provider) {
+      case 'ollama': return ollama.listModels(config.baseURL)
+      case 'openai-compatible': return openaiCompatible.listModels(config.baseURL, config.apiKey)
+      default: return lmstudio.listModels(config.baseURL)
+    }
+  }
+
+  /** Whether the configured server answers. */
+  static checkHealth(config: Pick<LLMConfig, 'provider' | 'baseURL' | 'apiKey'>): Promise<boolean> {
+    switch (config.provider) {
+      case 'ollama': return ollama.checkHealth(config.baseURL)
+      case 'openai-compatible': return openaiCompatible.checkHealth(config.baseURL, config.apiKey)
+      default: return lmstudio.checkHealth(config.baseURL)
+    }
+  }
+
   static getOllamaProvider():   OllamaProvider   { return ollama }
   static getLMStudioProvider(): LMStudioProvider { return lmstudio }
+  static getOpenAICompatibleProvider(): OpenAICompatibleProvider { return openaiCompatible }
 }

@@ -23,7 +23,10 @@ export interface RunCall { instruction: string; cwd: string; attachments: Attach
 
 export class FakeRuntime extends EventEmitter implements RuntimeLike {
   readonly runs: RunCall[] = []
-  readonly confirms: Array<[boolean, boolean | undefined]> = []
+  /** [approved, trustFolder], and `true` third when the card's rule was chosen. */
+  readonly confirms: Array<[boolean, boolean | undefined] | [boolean, boolean | undefined, true]> = []
+  /** Each confirm's rejected hunks (undefined: none), in order. */
+  readonly rejects: Array<number[] | undefined> = []
   readonly injected: string[] = []
   aborts = 0
   private aborted = false
@@ -72,8 +75,9 @@ export class FakeRuntime extends EventEmitter implements RuntimeLike {
     if (this.waiting?.kind === 'wait') this.continue()
   }
 
-  confirm(approved: boolean, trustFolder?: boolean): void {
-    this.confirms.push([approved, trustFolder])
+  confirm(approved: boolean, trustFolder?: boolean, addRule?: boolean, rejectHunks?: number[]): void {
+    this.confirms.push(addRule ? [approved, trustFolder, true] : [approved, trustFolder])
+    this.rejects.push(rejectHunks)
     if (this.waiting?.kind !== 'wait') return
     if (!approved) this.denied = true
     this.continue()

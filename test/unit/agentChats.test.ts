@@ -217,6 +217,32 @@ describe('agent chats', () => {
     await c.prompt(hubId, 'needs-permission', { from: 'tester', waitMs: 5000 })
     expect(a.asked.at(-1).options.map((o: any) => o.optionId)).toEqual(['yes', 'no'])
   })
+
+  it('names a chat another agent started after its message, without the note for the model, and keeps that name', async () => {
+    const a = app()
+    const s = await newAgentChat(a.peer)
+    await until(() => !!a.presence.agentId('p1'))
+    const hubId = (await a.peer.request<any>('_localcode/agents/list')).self[s.sessionId]
+    const c = await HubClient.connect()
+    clients.push(c)
+    const title = async () => (await a.peer.request<any[]>('_localcode/chats/list')).find((x) => x.id === s.sessionId)?.title
+    await c.prompt(hubId, fromAgent('relay', 'Please review   the login\nflow before Friday'), { from: 'tester', waitMs: 5000 })
+    expect(await title()).toBe('Please review the login flow before Friday')
+    await c.prompt(hubId, 'Something else entirely', { from: 'tester', waitMs: 5000 })
+    expect(await title()).toBe('Please review the login flow before Friday')
+  })
+
+  it('keeps a chat you named or wrote in first under its name when another agent writes', async () => {
+    const a = app()
+    const s = await newAgentChat(a.peer)
+    await prompt(a.peer, s.sessionId, 'Fix the flaky test')
+    await until(() => !!a.presence.agentId('p1'))
+    const hubId = (await a.peer.request<any>('_localcode/agents/list')).self[s.sessionId]
+    const c = await HubClient.connect()
+    clients.push(c)
+    await c.prompt(hubId, 'Unrelated request', { from: 'tester', waitMs: 5000 })
+    expect((await a.peer.request<any[]>('_localcode/chats/list')).find((x) => x.id === s.sessionId)?.title).toBe('Fix the flaky test')
+  })
 })
 
 afterEach(() => { try { rmSync(cwd, { recursive: true, force: true }) } catch { /* in use on Windows */ } })

@@ -4,6 +4,8 @@ import { randomBytes } from 'crypto'
 import type { Message } from '../shared/types'
 import { localcodeHome } from '../shared/home'
 import type { ChatEvent, ChatMode } from './events'
+import type { TurnMark } from './rewind'
+import { fileHistory } from '../agent/fileHistory'
 
 export type { ChatMode }
 
@@ -23,6 +25,10 @@ export interface StoredChat {
   updatedAt: number
   history: Message[]
   transcript: ChatEvent[]
+  /** Where each user message began, for rewind; chats from before rewind have none. */
+  turns?: TurnMark[]
+  /** History messages dropped from the front, so the marks' positions stay right. */
+  historyBase?: number
 }
 
 export interface ChatSummary { id: string; title: string; cwd: string; mode: ChatMode; kind: ChatKind; updatedAt: number }
@@ -114,6 +120,8 @@ export function deleteChat(id: string): boolean {
   const file = fileFor(id)
   if (!file) return false
   summaries.delete(file)
+  // The chat's file checkpoints (rewind) go with it.
+  fileHistory.drop(id)
   try { fs.unlinkSync(file); return true } catch { return false }
 }
 

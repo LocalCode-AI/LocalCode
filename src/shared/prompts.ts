@@ -151,9 +151,16 @@ const TOOLS_MUTATING = `### Shell
 - **run_tests**: Auto-detect and run the project's test suite (npm test, cargo test, go test, pytest, mvn test, gradle test)
   {"tool": "run_tests", "arguments": {}}`
 
+/** The to-do list: build and debug mode only (plan mode writes its plan as text). */
+const TOOL_TODO = `### To-do list
+- **todo_write**: Keep a to-do list for the current task, shown to the user as a checklist. Send the whole list every time; it replaces the previous one. Status is "pending", "in_progress" or "completed", and only one step is in_progress at a time.
+  {"tool": "todo_write", "arguments": {"todos": [{"content": "Find the config loader", "status": "completed"}, {"content": "Add the timeout setting", "status": "in_progress"}, {"content": "Run the tests", "status": "pending"}]}}`
+
 const TOOLS_ALL = `## Available Tools
 
 ${TOOLS_MUTATING}
+
+${TOOL_TODO}
 
 ${TOOLS_READONLY}`
 
@@ -167,6 +174,7 @@ Every tool call is a full round-trip. Be deliberate:
 - Prefer edit_file for changes; never read-then-rewrite a whole file.
 - Don't run exploratory commands "just in case" — only act when it advances the task.
 - Run lsp_check / run_tests ONCE after your final code change, not after every edit.
+- For a task with 3 or more steps, write a to-do list with todo_write before you start and update it as each step starts and finishes. Skip it for one or two step tasks.
 
 ## Rules
 

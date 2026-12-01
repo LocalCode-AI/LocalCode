@@ -5,6 +5,7 @@ import { ToolResult } from '../../shared/types'
 import { decodeContent, hintFromPath } from './decoders'
 import { planEdit } from './fuzzyEdit'
 import { checkpoints } from '../checkpoints'
+import { applyHunks, rejectedNote, type Hunk } from '../hunks'
 
 // Extensions that get auto-decoded (pretty-printed) even without an explicit format
 const AUTO_DECODE_EXTS = new Set(['.json', '.jsonc'])
@@ -172,6 +173,44 @@ export async function editFileTool(filePath: string, oldStr: string, newStr: str
       diffContextBefore: contextBefore,
       diffContextAfter: contextAfter,
     },
+  }
+}
+
+/**
+ * Writes only the accepted hunks of a change the user saw (`shown`: the file
+ * then). A file that changed since gets them where they still match, or
+ * nothing at all.
+ */
+export async function writeHunksTool(
+  filePath: string,
+  shown: string,
+  hunks: Hunk[],
+  rejected: number[],
+  cwd: string,
+  owner?: string,
+): Promise<ToolResult> {
+  const resolved = resolve(cwd, filePath)
+  let current: string
+  try {
+    current = await readFile(resolved, 'utf-8')
+  } catch (err) {
+    return { success: false, output: '', error: friendlyFsError('read', filePath, err) }
+  }
+  const accept = new Set(hunks.map((_, i) => i).filter((i) => !rejected.includes(i)))
+  const outcome = applyHunks(shown, hunks, accept, current)
+  if (!outcome.ok) {
+    return { success: false, output: '', error: `Not written: ${outcome.reason} ("${filePath}"). Read the file again before changing it.` }
+  }
+  try {
+    await checkpoints.record(resolved, owner)
+    await writeFile(resolved, outcome.content, 'utf-8')
+  } catch (err) {
+    return { success: false, output: '', error: friendlyFsError('write', filePath, err) }
+  }
+  return {
+    success: true,
+    output: `Edited: ${resolved}. ${rejectedNote(hunks, rejected)}`,
+    meta: buildWriteDiff(filePath, current, outcome.content, false),
   }
 }
 

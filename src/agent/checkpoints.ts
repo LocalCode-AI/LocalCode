@@ -9,6 +9,7 @@
 import { readFile, writeFile, rm, mkdir } from 'fs/promises'
 import { existsSync, statSync } from 'fs'
 import { dirname, relative, isAbsolute } from 'path'
+import { fileHistory } from './fileHistory'
 
 interface Change {
   path: string
@@ -38,6 +39,8 @@ class Checkpoints {
   /** Start a new task — /undo all reverts back to here. */
   beginTask(owner?: string): void {
     this.tasks.set(owner, ++this.seq)
+    // A chat's turns are also kept on disk, for /rewind.
+    fileHistory.beginTurn(owner)
   }
 
   /** Call before modifying `path`. Directories and huge files are skipped. */
@@ -46,14 +49,25 @@ class Checkpoints {
     if (existsSync(path)) {
       try {
         const st = statSync(path)
-        if (!st.isFile() || st.size > MAX_FILE_BYTES) return
+        if (!st.isFile() || st.size > MAX_FILE_BYTES) return fileHistory.record(owner, path, 'skip')
         before = await readFile(path)
       } catch {
-        return
+        return fileHistory.record(owner, path, 'skip')
       }
     }
+    fileHistory.record(owner, path, before)
     this.changes.push({ path, before, task: this.tasks.get(owner) ?? 0, owner })
     if (this.changes.length > MAX_CHANGES) this.changes.shift()
+  }
+
+  /** A file tool is done: what it left is what /rewind compares against later. */
+  settle(owner?: string): void {
+    fileHistory.settle(owner)
+  }
+
+  /** The owner's files went back further (/rewind): its undo steps no longer apply. */
+  forget(owner?: string): void {
+    this.changes = this.changes.filter((c) => c.owner !== owner)
   }
 
   get count(): number {

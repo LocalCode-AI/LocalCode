@@ -87,6 +87,21 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     description: "Read another agent's last answer.",
     parameters: obj({ id: str('Agent id from agents_list') }, ['id']),
   },
+  // Changes only the chat's to-do list, so it never asks. Not in plan mode or a chat.
+  {
+    name: 'todo_write',
+    description: 'Keep a to-do list for the current task, shown to the user as a checklist. Use it for any task with 3 or more steps: write the list before you start, then call it again with the whole updated list whenever a step starts or finishes. Exactly one step is in_progress while you work on it; mark it completed as soon as it is done. Skip it for simple one or two step tasks.',
+    parameters: obj({
+      todos: {
+        type: 'array',
+        description: 'The whole list, in order. It replaces the previous one.',
+        items: obj({
+          content: str('The step, short and concrete, e.g. "Add the timeout setting"'),
+          status: { type: 'string', enum: ['pending', 'in_progress', 'completed'] },
+        }, ['content', 'status']),
+      },
+    }, ['todos']),
+  },
 
   // ── write / act ──
   {

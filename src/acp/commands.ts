@@ -5,12 +5,13 @@ import { writeFileSync } from 'fs'
 import { basename, join } from 'path'
 import { checkpoints, displayPath } from '../agent/checkpoints'
 import { INSTRUCTIONS_TEMPLATE, projectInstructionsPath } from '../agent/projectInstructions'
+import { REMEMBER_NO_FOLDER, remember, rememberReply } from '../agent/remember'
 import { ConfigManager } from '../config/ConfigManager'
 import type { ChatSession } from '../core/ChatSession'
+import { summarize, summaryMessage } from '../core/compact'
 import type { StopReason } from '../core/events'
 import { LLMRouter } from '../llm/LLMRouter'
-import { COMPACT_SUMMARY_PROMPT, REVIEW_PROMPT } from '../shared/prompts'
-import { parseThinking } from '../shared/utils'
+import { REVIEW_PROMPT } from '../shared/prompts'
 
 const REVIEW_TITLE = 'Review uncommitted changes'
 
@@ -21,9 +22,10 @@ export const ACP_COMMANDS: AcpCommand[] = [
   { name: 'compact', description: 'Summarize the conversation to free up context' },
   { name: 'review', description: 'Review the uncommitted changes' },
   { name: 'init', description: 'Create LOCALCODE.md with project instructions' },
+  { name: 'remember', description: 'Add a note to the project rules (LOCALCODE.md)', input: { hint: 'what to remember, e.g. use pnpm, not npm' } },
 ]
 
-export type SlashCommand = 'undo' | 'undo all' | 'compact' | 'review' | 'init'
+export type SlashCommand = 'undo' | 'undo all' | 'compact' | 'review' | 'init' | 'remember'
 
 const COMMANDS: Record<string, SlashCommand> = {
   '/undo': 'undo',
@@ -33,9 +35,14 @@ const COMMANDS: Record<string, SlashCommand> = {
   '/init': 'init',
 }
 
+/** "/remember" with or without its note. */
+const REMEMBER = /^\/remember(?:\s|$)/
+
 /** The command a prompt is, or null when it is a normal prompt. */
 export function parseSlashCommand(text: string): SlashCommand | null {
-  return COMMANDS[text.trim().replace(/\s+/g, ' ')] ?? null
+  const t = text.trim()
+  if (REMEMBER.test(t)) return 'remember'
+  return COMMANDS[t.replace(/\s+/g, ' ')] ?? null
 }
 
 export interface CommandContext {
@@ -44,6 +51,8 @@ export interface CommandContext {
   say(text: string): void
   /** Aborted when the client cancels the turn. */
   signal: AbortSignal
+  /** The prompt as typed: /remember takes its note from it. */
+  input?: string
 }
 
 export async function runSlashCommand(cmd: SlashCommand, ctx: CommandContext): Promise<StopReason> {
@@ -54,6 +63,12 @@ export async function runSlashCommand(cmd: SlashCommand, ctx: CommandContext): P
     case 'undo all': ctx.say(await undo(cmd === 'undo all', ctx.session)); return 'end_turn'
     case 'init': ctx.say(init(ctx.session.cwd)); return 'end_turn'
     case 'compact': return compact(ctx)
+    case 'remember':
+      // A chat has no folder: nothing is written anywhere.
+      ctx.say(ctx.session.kind === 'chat'
+        ? REMEMBER_NO_FOLDER
+        : rememberReply(remember(ctx.session.cwd, (ctx.input ?? '').trim().replace(REMEMBER, ''))))
+      return 'end_turn'
   }
 }
 
@@ -102,28 +117,21 @@ async function compact(ctx: CommandContext): Promise<StopReason> {
     ctx.say('Nothing to compact.')
     return 'end_turn'
   }
-  let compacted = ''
+  let text = ''
   try {
-    const result = await LLMRouter.stream(
-      [{ role: 'system', content: COMPACT_SUMMARY_PROMPT }, { role: 'user', content: summary }],
-      LLMRouter.forMode(ConfigManager.getInstance().get().llm, session.mode),
-      (t) => { compacted += t },
-      ctx.signal,
-    )
-    compacted = result.response || compacted
+    text = await summarize(summary, LLMRouter.forMode(ConfigManager.getInstance().get().llm, session.mode), ctx.signal)
   } catch (err) {
     if (ctx.signal.aborted) return 'cancelled'
     ctx.say(`Could not compact: ${(err as Error).message}`)
     return 'end_turn'
   }
   if (ctx.signal.aborted) return 'cancelled'
-  const text = parseThinking(compacted).response.trim()
   if (!text) {
     // Keep the history: an empty summary would make the agent forget everything.
     ctx.say('Could not compact: the model returned no summary.')
     return 'end_turn'
   }
-  session.replaceHistory([{ role: 'assistant', content: `Summary of the conversation so far:\n${text}` }])
+  session.replaceHistory([summaryMessage(text)])
   ctx.say(`[Compacted]\n${text}`)
   return 'end_turn'
 }

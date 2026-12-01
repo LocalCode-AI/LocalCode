@@ -106,6 +106,8 @@ describe('settings', () => {
       updateCheck: true,
       lspAutoInstall: true,
       hub: true,
+      bell: true,
+      autoCompact: true,
     })
   })
 })

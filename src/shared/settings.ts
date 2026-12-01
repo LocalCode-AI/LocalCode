@@ -4,6 +4,8 @@
 
 import { AppConfig } from './types'
 import type { ConfigManager } from '../config/ConfigManager'
+import { DEFAULT_URLS, providerLabel } from '../llm/providerInfo'
+import { parseHooks } from '../hooks-runtime/parse'
 
 export type SettingKind = 'toggle' | 'choice' | 'number' | 'text' | 'action'
 
@@ -38,14 +40,13 @@ export const prefs = (cfg: AppConfig) => ({
   updateCheck: cfg.updates?.check !== false,
   lspAutoInstall: cfg.lsp?.autoInstall !== false,
   hub: cfg.hub?.enabled !== false,
+  bell: cfg.ui?.bell !== false,
+  autoCompact: cfg.context?.autoCompact !== false,
 })
 
 const onOff = (v: boolean) => (v ? 'on' : 'off')
 
-const DEFAULT_URL: Record<string, string> = {
-  ollama: 'http://localhost:11434',
-  lmstudio: 'http://localhost:1234/v1',
-}
+const DEFAULT_URL = DEFAULT_URLS
 
 export const SETTINGS: SettingDef[] = [
   // ── Model ──────────────────────────────────────────────────────────────────
@@ -53,10 +54,10 @@ export const SETTINGS: SettingDef[] = [
     id: 'provider',
     group: 'Model and server',
     label: 'server',
-    hint: 'Which app runs the model',
+    hint: 'Which app runs the model. OpenAI compatible: llama.cpp, vLLM, Jan, LocalAI',
     kind: 'choice',
-    choices: ['lmstudio', 'ollama'],
-    show: (c) => (c.llm.provider === 'lmstudio' ? 'LM Studio' : c.llm.provider === 'ollama' ? 'Ollama' : c.llm.provider),
+    choices: ['lmstudio', 'ollama', 'openai-compatible'],
+    show: (c) => providerLabel(c.llm.provider),
     raw: (c) => c.llm.provider,
     set: (cm, v) => {
       const provider = String(v) as AppConfig['llm']['provider']
@@ -145,15 +146,29 @@ export const SETTINGS: SettingDef[] = [
     set: (cm, v) => cm.set({ hub: { ...cm.get().hub, enabled: Boolean(v) } }),
   },
   {
-    id: 'dangerous',
+    id: 'autoCompact',
     group: 'Agent',
-    label: 'dangerous commands',
-    hint: 'rm -rf, force push and the like: ask first, or allow',
-    kind: 'choice',
-    choices: ['ask', 'allow'],
-    show: (c) => (c.security?.allowDangerousCommands ? 'allow' : 'ask'),
-    raw: (c) => (c.security?.allowDangerousCommands ? 'allow' : 'ask'),
-    set: (cm, v) => cm.set({ security: { ...cm.get().security, allowDangerousCommands: v === 'allow' } }),
+    label: 'compact automatically',
+    hint: 'Summarize the conversation before the next prompt once the context is 85% full',
+    kind: 'toggle',
+    on: (c) => prefs(c).autoCompact,
+    show: (c) => onOff(prefs(c).autoCompact),
+    set: (cm, v) => cm.set({ context: { ...cm.get().context, autoCompact: Boolean(v) } }),
+  },
+  // Dangerous commands (rm -rf, force push) always ask; there used to be a
+  // setting to allow them that nothing read. A permission rule that writes the
+  // command out is the way to let one run.
+  {
+    id: 'permissions',
+    group: 'Agent',
+    label: 'permission rules',
+    hint: 'Allow, ask or deny by tool and command, like shell(npm test). Enter lists them',
+    kind: 'action',
+    show: (c) => {
+      const p = c.permissions ?? {}
+      const n = (p.allow?.length ?? 0) + (p.ask?.length ?? 0) + (p.deny?.length ?? 0)
+      return n === 0 ? 'none' : `${n} rule${n === 1 ? '' : 's'}`
+    },
   },
   {
     id: 'trusted',
@@ -197,6 +212,16 @@ export const SETTINGS: SettingDef[] = [
     set: (cm, v) => cm.set({ ui: { ...cm.get().ui, mouse: Boolean(v) } }),
   },
   {
+    id: 'bell',
+    group: 'Interface',
+    label: 'bell',
+    hint: 'Ring the terminal bell when a task is done or a question waits for you',
+    kind: 'toggle',
+    on: (c) => prefs(c).bell,
+    show: (c) => onOff(prefs(c).bell),
+    set: (cm, v) => cm.set({ ui: { ...cm.get().ui, bell: Boolean(v) } }),
+  },
+  {
     id: 'updateCheck',
     group: 'Interface',
     label: 'update check',
@@ -217,6 +242,28 @@ export const SETTINGS: SettingDef[] = [
     on: (c) => prefs(c).discord,
     show: (c) => onOff(prefs(c).discord),
     set: (cm, v) => cm.set({ discord: { ...cm.get().discord, enabled: Boolean(v) } }),
+  },
+  {
+    id: 'hooks',
+    group: 'Integrations',
+    label: 'hooks',
+    hint: 'Your commands that run on agent events, set in the config file. Enter lists them',
+    kind: 'action',
+    show: (c) => {
+      const n = parseHooks((c as { hooks?: unknown }).hooks, 'user').hooks.length
+      return n === 0 ? 'none' : `${n} hook${n === 1 ? '' : 's'}`
+    },
+  },
+  {
+    id: 'mcp',
+    group: 'Integrations',
+    label: 'MCP servers',
+    hint: 'Programs that give the agent more tools, set in the config file or .mcp.json. Enter lists them',
+    kind: 'action',
+    show: (c) => {
+      const servers = c.mcpServers && typeof c.mcpServers === 'object' ? Object.keys(c.mcpServers).length : 0
+      return servers === 0 ? 'none of yours' : `${servers} of yours`
+    },
   },
 ]
 

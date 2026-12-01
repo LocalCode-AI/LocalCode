@@ -12,6 +12,8 @@ import { webFetchTool, httpRequestTool } from './network'
 import { webSearchTool } from './webSearch'
 import { lspCheckTool, lspHoverTool, lspDefinitionTool } from './lsp'
 import { gitBranchTool, gitCommitTool, gitLogTool, gitStashTool, runTestsTool } from './git'
+import { todoWriteTool } from './todo'
+import { isMcpTool, mcp } from '../../mcp/manager'
 
 /**
  * Run one tool call. `onOutput` streams the live output of long-running tools
@@ -100,6 +102,10 @@ export async function executeTool(
         return r.ok ? { success: true, output: r.text } : { success: false, output: '', error: r.error }
       }
 
+      // ── To-do list (the chat's state only) ────────────────────────────────────
+      case 'todo_write':
+        return todoWriteTool(args)
+
       // ── Other agents ──────────────────────────────────────────────────────────
       case 'agents_list':
       case 'agent_read':
@@ -116,6 +122,8 @@ export async function executeTool(
         return lspDefinitionTool(String(args.path || ''), Number(args.line || 1), Number(args.col || 1), cwd)
 
       default: {
+        // ── MCP servers' tools: mcp__<server>__<tool> ──────────────────────────
+        if (isMcpTool(tool)) return mcp.call(tool, args, cwd, signal)
         const regTool = globalRegistry.getTool(tool)
         if (regTool) {
           const output = await globalRegistry.executeTool(tool, args)

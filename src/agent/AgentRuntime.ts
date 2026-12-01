@@ -3,17 +3,21 @@ import * as os from 'os'
 import { resolve, dirname } from 'path'
 import { readFile } from 'fs/promises'
 
-interface ConfirmResult { ok: boolean; trust: boolean }
+interface ConfirmResult { ok: boolean; trust: boolean; rule?: boolean; reject?: number[] }
 import { Message, ToolCall, ToolResult, Attachment, ToolSchema, NativeToolCall, LLMConfig } from '../shared/types'
 import { LLMRouter } from '../llm/LLMRouter'
+import { unreachableHelp } from '../llm/providerInfo'
 import { toolsFor } from './toolSchemas'
 import { loadInstructions } from './projectInstructions'
 import { executeTool } from './tools'
 import { planEdit } from './tools/fuzzyEdit'
+import { writeHunksTool } from './tools/filesystem'
+import { applyHunks, computeHunks, parseRejected, type Hunk } from './hunks'
 import { parseToolCall, looksLikeToolCall } from './toolCallParser'
 import { checkpoints } from './checkpoints'
 import { ConfigManager } from '../config/ConfigManager'
 import { CommandGuard } from '../security/CommandGuard'
+import { addUserRule, permissionDecision, suggestRule } from '../security/permissionRules'
 import { MAX_AGENT_ITERATIONS } from '../shared/constants'
 import { CHAT_CONVERSATIONAL_PROMPT, CONVERSATIONAL_SYSTEM_PROMPT, chatSystemPrompt, systemPrompt } from '../shared/prompts'
 import { activateSkill, catalogBudget, enabledSkills, skillCatalog } from '../skills/skills'
@@ -21,6 +25,9 @@ import { HUB_TOOLS, agentName, approveSend, checkStart, sendApproved } from '../
 import { prefs } from '../shared/settings'
 import { UNTRUSTED_LSP } from '../lsp/LspManager'
 import { globalRegistry } from '../plugins/registry.js'
+import * as hooks from '../hooks-runtime'
+import { MCP_APPROVAL_TOOL, READY_WAIT_MS, approvalReason, isMcpTool, mcp, mcpCallReason, mcpPromptSection, mcpSchemas, type OfferedTool } from '../mcp/manager'
+import { describeServer } from '../mcp/config'
 
 export type AgentMode = 'build' | 'plan' | 'debug'
 
@@ -41,6 +48,8 @@ const READ_ONLY_TOOLS = new Set([
   'lsp_hover', 'lsp_definition',
   'web_search', 'web_fetch', 'use_skill',
   'agents_list', 'agent_read',
+  // Writes only the chat's to-do list.
+  'todo_write',
 ])
 
 /** Tools that start a language server (LspManager). */
@@ -109,8 +118,12 @@ export class AgentRuntime extends EventEmitter {
     this.confirmResolve = null
   }
 
-  confirm(approved: boolean, trustFolder = false): void {
-    this.confirmResolve?.({ ok: approved, trust: trustFolder })
+  /**
+   * `addRule`: also store the card's "Always allow" rule (confirm_required's `rule`).
+   * `rejectHunks`: indexes of the diff preview's hunks not to write (only with approved).
+   */
+  confirm(approved: boolean, trustFolder = false, addRule = false, rejectHunks?: number[]): void {
+    this.confirmResolve?.({ ok: approved, trust: trustFolder, rule: addRule, reject: rejectHunks })
     this.confirmResolve = null
   }
 
@@ -119,11 +132,37 @@ export class AgentRuntime extends EventEmitter {
     this.injectionQueue.push(message)
   }
 
+  // ── Hooks (hooks-runtime): the user's commands around a turn and its tools ──
+  /** The finished run's 'done', sent after the stop hooks. */
+  private finalDone: Record<string, unknown> | null = null
+  /** What sessionStart and userPromptSubmit hooks add to the prompt. */
+  private hookContext = ''
+  private hookScope: hooks.HookScope | null = null
+  /** sessionStart key of a run without a chat id. */
+  private readonly runtimeKey = `runtime-${Math.random().toString(36).slice(2)}`
+
   async run(instruction: string, cwd?: string, attachments: Attachment[] = [], mode: AgentMode = 'build', history: Message[] = [], owner?: string, opts: RunOptions = {}): Promise<void> {
-    const delivered = opts.delivered === true
     this.aborted = false
-    this.owner = owner
     this.toolCtl = new AbortController()
+    this.finalDone = null
+    this.hookContext = ''
+    const workDir = cwd || ConfigManager.getInstance().get().workspaceDir || os.homedir()
+    this.hookScope = { cwd: workDir, chatId: owner, delivered: opts.delivered === true, signal: this.toolCtl.signal, notice: (t) => this.emit('notice', t) }
+    const before = await hooks.beforeTurn(instruction, this.hookScope, owner ?? this.runtimeKey)
+    // Stopped, or a hook blocked the prompt (it said why): the model never sees it.
+    if (this.aborted || before.blocked !== null) return void this.emit('done', { response: '', aborted: true })
+    this.hookContext = before.context
+    await this.runTask(instruction, cwd, attachments, mode, history, owner, opts)
+    const done = this.finalDone as { response?: string; aborted?: boolean } | null
+    this.finalDone = null
+    if (!done) return
+    if (!done.aborted && !this.aborted) await hooks.stop(String(done.response ?? ''), this.hookScope)
+    this.emit('done', done)
+  }
+
+  private async runTask(instruction: string, cwd?: string, attachments: Attachment[] = [], mode: AgentMode = 'build', history: Message[] = [], owner?: string, opts: RunOptions = {}): Promise<void> {
+    const delivered = opts.delivered === true
+    this.owner = owner
     const config = ConfigManager.getInstance().get()
     // Plan / debug mode may run on a model of their own.
     const llm = LLMRouter.forMode(config.llm, mode)
@@ -162,14 +201,15 @@ export class AgentRuntime extends EventEmitter {
 
     // A chat has no working directory: its scratch folder is nobody's business.
     const where = chat ? '' : `\n\nWorking directory: ${workDir}`
-    const userContent = fileContext
+    const userContent = (fileContext
       ? `${fileContext}\n\nTask: ${cleanedInstruction}${where}`
       : `Task: ${cleanedInstruction}${where}`
+    ) + this.hookContext
 
     // Short conversational inputs — skip the tool loop entirely
     // Only a fresh conversation takes the shortcut: mid-conversation, "ok" or
     // "yes" answer a question the agent asked and need the history and tools.
-    if (CONVERSATIONAL.test(instruction.trim()) && !attachments.length && history.length === 0) {
+    if (CONVERSATIONAL.test(instruction.trim()) && !attachments.length && history.length === 0 && !this.hookContext) {
       this.emit('thinking')
       let fullResponse = ''
       const msgs: Message[] = [
@@ -200,6 +240,8 @@ export class AgentRuntime extends EventEmitter {
           .map(t => `- **${t.name}**: ${t.description}\n  {"tool": "${t.name}", "arguments": {}}`)
           .join('\n')
       : ''
+    // MCP servers' tools (src/mcp), not while planning or in a chat: they reach beyond the folder.
+    const mcpTools = planMode || chat ? [] : await this.mcpTools(workDir, delivered)
 
     // Tools go through the server's function-calling API when the model
     // supports it — no JSON to get wrong in the answer text. Otherwise they
@@ -213,14 +255,14 @@ export class AgentRuntime extends EventEmitter {
     const hubOn = prefs(config).hub
     const promptFor = (nativeTools: boolean) => chat
       ? chatSystemPrompt({ native: nativeTools, skills, hub: hubOn })
-      : systemPrompt(mode, { native: nativeTools, instructions: instructions.text, skills, hub: hubOn }) + (nativeTools ? '' : pluginSection)
+      : systemPrompt(mode, { native: nativeTools, instructions: instructions.text, skills, hub: hubOn }) + (nativeTools ? '' : pluginSection + mcpPromptSection(mcpTools))
     /** A chat's tools; the same test refuses any other call the model makes up. */
     const chatAllows = (name: string) => CHAT_TOOLS.has(name) && (hubOn || !HUB_TOOLS.has(name))
-    const nativeTools: ToolSchema[] = toolsFor(
+    const nativeTools: ToolSchema[] = [...toolsFor(
       (name) => (name !== 'use_skill' || !!skills) && (hubOn || !HUB_TOOLS.has(name)) && (!planMode || PLAN_ALLOWED_TOOLS.has(name))
         && (!chat || chatAllows(name)),
       registryTools,
-    )
+    ), ...mcpSchemas(mcpTools)]
     this.emit('tool_mode', { native })
 
     const messages: Message[] = [
@@ -432,6 +474,25 @@ export class AgentRuntime extends EventEmitter {
         continue
       }
 
+      // Permission rules (security/permissionRules): a deny refuses the call here,
+      // an ask always asks, an allow runs it without asking. Another agent's turn gets no allow.
+      const ruled = permissionDecision(
+        { tool: toolCall.tool, args: toolCall.arguments, workDir },
+        {
+          delivered,
+          once: toolCall.tool === 'agent_start',
+          dangerous: toolCall.tool === 'run_shell' && !CommandGuard.check(String(toolCall.arguments.command || '')).safe,
+        },
+      )
+      if (ruled.kind === 'deny') {
+        const inFile = ruled.source === 'project' ? ' in this project\'s .localcode/settings.json' : ''
+        const result: ToolResult = { success: false, output: '', error: `Not run: denied by the permission rule ${ruled.rule}${inFile}.` }
+        this.emit('tool_call', { toolCall })
+        this.emit('tool_result', { toolCall, result })
+        reply(resultText(toolCall, result, !!call))
+        continue
+      }
+
       // An agent_start for an unknown agent or folder fails before the human is
       // asked: the card only ever names a real agent and folder.
       let startReason = ''
@@ -447,8 +508,11 @@ export class AgentRuntime extends EventEmitter {
         startReason = checked.reason
       }
 
+      // Set when the card took only some of an edit's hunks: those are written instead.
+      let partly: PartialWrite | undefined
       // Read-only tools: skip confirmation entirely — they have no side effects
-      if (!READ_ONLY_TOOLS.has(toolCall.tool)) {
+      // (unless an ask rule names them).
+      if (ruled.kind === 'ask' || !READ_ONLY_TOOLS.has(toolCall.tool)) {
         // Dangerous shell command? Ask the user explicitly with a warning before proceeding.
         let dangerous = false
         let dangerReason = ''
@@ -462,6 +526,8 @@ export class AgentRuntime extends EventEmitter {
         }
 
         let diffPreview: DiffPreview | undefined
+        // The file as the card shows it, and what the call would make of it.
+        let edited: { shown: string; target: string } | undefined
         if (toolCall.tool === 'edit_file') {
           const filePath = String(toolCall.arguments.path || '')
           const oldStr = String(toolCall.arguments.old || '')
@@ -472,6 +538,7 @@ export class AgentRuntime extends EventEmitter {
             // shows exactly what is about to change.
             const outcome = planEdit(content, oldStr, newStr)
             if (outcome.ok) {
+              edited = { shown: content, target: outcome.plan.content }
               const { startLine, oldLines, newLines } = outcome.plan
               const allLines = content.split(/\r?\n/)
               const CONTEXT = 3
@@ -490,6 +557,7 @@ export class AgentRuntime extends EventEmitter {
           const newContent = String(toolCall.arguments.content || '')
           try {
             const oldContent = await readFile(resolve(workDir, filePath), 'utf-8')
+            edited = { shown: oldContent, target: newContent }
             // Show a simplified diff preview (first changed region)
             const oldLines = oldContent.split('\n')
             const newLines = newContent.split('\n')
@@ -508,12 +576,25 @@ export class AgentRuntime extends EventEmitter {
             }
           } catch {}  // file doesn't exist yet → no preview needed
         }
+        // Two hunks or more: the card may take some of them. Only hunks that
+        // rebuild the call's result exactly are offered.
+        let partial: { shown: string; hunks: Hunk[] } | undefined
+        if (diffPreview && edited) {
+          const hunks = computeHunks(edited.shown, edited.target)
+          const whole = applyHunks(edited.shown, hunks, new Set(hunks.map((_, i) => i)))
+          if (hunks.length >= 2 && whole.ok && whole.content === edited.target) {
+            diffPreview.hunks = hunks
+            partial = { shown: edited.shown, hunks }
+          }
+        }
 
         // Starting another agent asks every time: no trusted folder, no "always".
         // So does every step of a turn another agent asked for: a message is never the human's approval.
-        const askEveryTime = toolCall.tool === 'agent_start' || delivered
+        // So does a call an ask rule names.
+        const askEveryTime = toolCall.tool === 'agent_start' || delivered || ruled.kind === 'ask'
         // Skip confirmation for trusted paths (dangerous ops always require confirm)
-        if (!dangerous && !askEveryTime) {
+        // and for an allow rule (one names a dangerous command only by writing it out).
+        if (ruled.kind === 'allow' || (!dangerous && !askEveryTime)) {
           // For shell commands there is no file path — check workDir itself
           // Never a model-supplied path for these: only the folder the chat works in.
           const targetPath = WORKDIR_TOOLS.has(toolCall.tool)
@@ -521,7 +602,8 @@ export class AgentRuntime extends EventEmitter {
             : resolve(workDir, String(toolCall.arguments.path || toolCall.arguments.from || ''))
           // agent_send asks once per chat and target; a trusted folder counts as approval, too.
           const sendOk = toolCall.tool === 'agent_send' && sendApproved(this.owner, String(toolCall.arguments.id || ''))
-          if (sendOk || ConfigManager.getInstance().isTrusted(targetPath)) {
+          // A trusted folder does not cover MCP tools: they reach beyond it.
+          if (ruled.kind === 'allow' || sendOk || (!isMcpTool(toolCall.tool) && ConfigManager.getInstance().isTrusted(targetPath))) {
             // auto-approved — skip dialog
             this.emit('tool_call', { toolCall })
             const result = await this.exec(toolCall, workDir)
@@ -541,12 +623,28 @@ export class AgentRuntime extends EventEmitter {
             ? `Send a message to ${await agentName(String(toolCall.arguments.id || ''))}`
             : toolCall.tool === 'agent_start'
               ? startReason
-              : toolCallReason(toolCall)
-        this.emit('confirm_required', { toolCall, reason: confirmReason, diffPreview, dangerous, ...(askEveryTime ? { once: true } : {}) })
-        const { confirmed, timedOut, trustFolder } = await this.waitForConfirmation()
+              : isMcpTool(toolCall.tool)
+                ? mcpCallReason(toolCall.tool, toolCall.arguments, workDir)
+                : toolCallReason(toolCall)
+        // "Always allow <command>": a rule of the user's instead of trusting the folder.
+        const rule = askEveryTime ? undefined : suggestRule(toolCall.tool, toolCall.arguments, dangerous)
+        this.emit('confirm_required', { toolCall, reason: confirmReason, diffPreview, dangerous, ...(askEveryTime ? { once: true } : {}), ...(rule ? { rule } : {}) })
+        const answer = await this.waitForConfirmation()
+        const { timedOut, trustFolder, addRule } = answer
+        let { confirmed } = answer
+        // Some hunks rejected: only the others are written. A list that does not
+        // fit the hunks shown, or rejects them all, writes nothing.
+        let rejected: number[] = []
+        if (confirmed && answer.reject?.length) {
+          const valid = partial ? parseRejected(answer.reject, partial.hunks.length) : null
+          if (!valid || valid.length === partial!.hunks.length) confirmed = false
+          else rejected = valid
+        }
+        if (confirmed && rejected.length) partly = { ...partial!, rejected }
+        if (confirmed && addRule && rule) addUserRule('allow', rule)
         // If user chose "trust folder", trust the whole working directory
         // so all subsequent operations (file writes AND shell commands) are auto-approved
-        if (confirmed && trustFolder && !askEveryTime) {
+        if (confirmed && trustFolder && !askEveryTime && !isMcpTool(toolCall.tool)) {
           ConfigManager.getInstance().trustPath(workDir)
         }
         // Allowed once in a delivered turn: the next send asks again.
@@ -568,7 +666,7 @@ export class AgentRuntime extends EventEmitter {
 
       this.emit('tool_call', { toolCall })
       const toolStart = Date.now()
-      const result = await this.exec(toolCall, workDir)
+      const result = await this.exec(toolCall, workDir, partly)
       if (debugMode) {
         this.emit('debug_info', { tool: toolCall.tool, elapsed: Date.now() - toolStart, success: result.success })
       }
@@ -635,10 +733,26 @@ export class AgentRuntime extends EventEmitter {
     // Tokens the model wrote for this task — the prompt resent each round is
     // not counted (the sidebar shows the context in use).
     const tokenCount = this.genTokens || undefined
-    this.emit('done', { ...payload, tokenCount, tokensPerSec })
+    // Sent by run() once the stop hooks are through.
+    this.finalDone = { ...payload, tokenCount, tokensPerSec }
   }
 
-  private async exec(toolCall: ToolCall, workDir: string): Promise<ToolResult> {
+  /** A tool, between the user's preToolUse and postToolUse hooks. */
+  private async exec(toolCall: ToolCall, workDir: string, partly?: PartialWrite): Promise<ToolResult> {
+    const scope = this.hookScope ?? { cwd: workDir, delivered: false, signal: this.toolCtl.signal, notice: (t: string) => this.emit('notice', t) }
+    const blocked = await hooks.preToolUse(toolCall, scope)
+    if (blocked) return { success: false, output: '', error: blocked }
+    const result = await this.runTool(toolCall, workDir, partly)
+    // What a file tool left, so /rewind can tell later changes by someone else from its own.
+    checkpoints.settle(this.owner)
+    return hooks.postToolUse(toolCall, result, scope)
+  }
+
+  private async runTool(toolCall: ToolCall, workDir: string, partly?: PartialWrite): Promise<ToolResult> {
+    // Only the hunks the card took, of the version it showed.
+    if (partly) {
+      return writeHunksTool(String(toolCall.arguments.path || ''), partly.shown, partly.hunks, partly.rejected, workDir, this.owner)
+    }
     // A chat loads the user's skills only, never those of the folder it runs in.
     if (this.toolPolicy === 'web' && toolCall.tool === 'use_skill') {
       const r = activateSkill(String(toolCall.arguments.name || ''), null)
@@ -652,9 +766,38 @@ export class AgentRuntime extends EventEmitter {
     return (chunk: string) => this.emit('tool_output', { toolCall, chunk })
   }
 
-  private waitForConfirmation(): Promise<{ confirmed: boolean; timedOut: boolean; trustFolder: boolean }> {
+  /**
+   * Starts this folder's MCP servers and returns their tools. A project's own
+   * server asks once first (allow or deny only); another agent's turn never
+   * says yes for the user, so it only gets servers allowed before.
+   */
+  private async mcpTools(workDir: string, delivered: boolean): Promise<OfferedTool[]> {
+    if (!delivered) {
+      for (const server of mcp.pendingApprovals(workDir)) {
+        if (this.aborted) return []
+        const toolCall: ToolCall = { tool: MCP_APPROVAL_TOOL, arguments: { server: server.name, target: describeServer(server.config!) } }
+        this.emit('confirm_required', { toolCall, reason: approvalReason(server), once: true })
+        const { confirmed } = await this.waitForConfirmation()
+        // Stopped while the card was up: no answer, so it asks again next time.
+        if (this.aborted) return []
+        if (confirmed) mcp.approve(server)
+        else mcp.deny(server)
+        const result: ToolResult = confirmed
+          ? { success: true, output: `Starting the MCP server ${server.name}.` }
+          : { success: false, output: '', error: `Not started. /mcp on ${server.name} starts it later.` }
+        this.emit('tool_result', { toolCall, result })
+      }
+    }
+    if (this.aborted) return []
+    mcp.ensure(workDir)
+    await mcp.ready(workDir, READY_WAIT_MS, this.toolCtl.signal)
+    for (const note of mcp.notices(workDir)) this.emit('notice', note)
+    return mcp.tools(workDir).tools
+  }
+
+  private waitForConfirmation(): Promise<{ confirmed: boolean; timedOut: boolean; trustFolder: boolean; addRule: boolean; reject?: number[] }> {
     return new Promise((resolve) => {
-      this.confirmResolve = ({ ok, trust }) => resolve({ confirmed: ok, timedOut: false, trustFolder: trust })
+      this.confirmResolve = ({ ok, trust, rule, reject }) => resolve({ confirmed: ok, timedOut: false, trustFolder: trust, addRule: rule === true, reject })
     })
   }
 }
@@ -774,6 +917,7 @@ function friendlyLLMError(err: unknown, cfg: { provider: string; baseURL?: strin
         '  Change URL: /config url http://localhost:1234/v1',
       ].join('\n')
     }
+    if (cfg.provider === 'openai-compatible') return unreachableHelp(cfg)
     return [
       `Connection failed (${cfg.provider}).`,
       '  Check URL: /config url <url>',
@@ -789,7 +933,8 @@ function friendlyLLMError(err: unknown, cfg: { provider: string; baseURL?: strin
     ].join('\n')
   }
 
-  return raw
+  // An Error's own text: String(err) would add "Error: ", and the screens label it as an error already.
+  return err instanceof Error && err.message ? err.message : raw
 }
 
 export interface DiffPreview {
@@ -799,4 +944,9 @@ export interface DiffPreview {
   startLine: number
   contextBefore: string[]
   contextAfter: string[]
+  /** The change in hunks, when it has two or more: the card may reject some (confirm's rejectHunks). */
+  hunks?: Hunk[]
 }
+
+/** An edit the card took only partly: its hunks, the file they were shown for, and the rejected ones. */
+interface PartialWrite { shown: string; hunks: Hunk[]; rejected: number[] }

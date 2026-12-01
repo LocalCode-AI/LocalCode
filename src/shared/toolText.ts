@@ -45,12 +45,19 @@ export function describeTool(tool: string, a: Record<string, unknown>, base?: st
     // A foreign agent's permission request, shown in the chat that started it.
     case 'agent_permission': return [`${String(a.agent ?? 'agent')}:`, String(a.title ?? '')]
     case 'use_skill': return ['skill', String(a.name ?? '')]
+    case 'todo_write': return ['todos', 'update the list']
     case 'web_fetch': return ['fetch', String(a.url ?? '')]
     case 'http_request': return [String(a.method || 'get').toLowerCase(), String(a.url ?? '')]
     case 'lsp_check': return ['check', nicePath(a.path || '.')]
     case 'lsp_hover': return ['hover', `${nicePath(a.path)}:${a.line}:${a.col}`]
     case 'lsp_definition': return ['define', `${nicePath(a.path)}:${a.line}:${a.col}`]
-    default: return [tool.replace(/_/g, ' '), '']
+    // A project's MCP server asking to start, and the servers' tools (mcp__<server>__<tool>).
+    case 'mcp_server': return ['start MCP server', String(a.server ?? '')]
+    default: {
+      const mcp = /^mcp__(.+?)__(.+)$/.exec(tool)
+      if (mcp) return [`${mcp[1]}:`, mcp[2]]
+      return [tool.replace(/_/g, ' '), '']
+    }
   }
 }
 

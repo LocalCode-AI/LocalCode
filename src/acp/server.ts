@@ -8,6 +8,7 @@ import { existsSync } from 'fs'
 import { basename, isAbsolute, resolve } from 'path'
 import { fileURLToPath } from 'url'
 import { checkpoints } from '../agent/checkpoints'
+import { isRewindMode } from '../core/rewind'
 import { ConfigManager } from '../config/ConfigManager'
 import { ChatSession, OUTPUT_TAIL, type ChatSessionOptions } from '../core/ChatSession'
 import { deleteChat, listChats, loadChat, renameChat, type ChatKind } from '../core/chatStore'
@@ -25,10 +26,14 @@ import { reservedCommands, enabledSkills, discoverSkills, readSkill, isEditableS
 import { CHAT_REFUSAL } from '../agent/AgentRuntime'
 import { isForeignKind, unknownKind } from '../hub/foreign'
 import { AgentChat, agentKinds, deleteAgentChat, findImportedChat, isAgentChatId, listAgentChats, loadAgentChat, newAgentChatId } from './agentChats'
-import { listExternalSessions, readExternalSession } from './externalSessions'
+import { followExternalSession, listExternalSessions, readExternalSession, type ExternalSession } from './externalSessions'
 import { ACP_COMMANDS, parseSlashCommand, runSlashCommand } from './commands'
 import { RPC, RpcPeer } from './rpc'
 import { acpToolKind, acpToolTitle } from './toolKinds'
+import { hookViews } from '../hooks-runtime'
+import { ruleLabel, setUserRules, validateRules } from '../security/permissionRules'
+import { isMcpTool, mcp } from '../mcp/manager'
+import { registerWorktree, withWorktree } from './worktree'
 
 export interface AcpServerOptions {
   createSession?: (o: ChatSessionOptions) => ChatSession
@@ -74,7 +79,24 @@ const fail = (code: number, message: string) => ({ code, message })
 const badParams = (message: string) => fail(RPC.INVALID_PARAMS, message)
 const textBlock = (text: string) => ({ type: 'text', text })
 const isMode = (m: unknown): m is ChatMode => MODES.some((x) => x.id === m)
-const isChoice = (c: unknown): c is PermissionChoice => c === 'allow' || c === 'always' || c === 'deny'
+const isChoice = (c: unknown): c is PermissionChoice => c === 'allow' || c === 'always' || c === 'rule' || c === 'deny'
+
+/** Longest command an "Always allow ..." button names before it is cut. */
+const RULE_LABEL_MAX = 48
+
+/** The options of a permission card: "Always allow <command>" when the event offers a rule. */
+export function permissionOptions(e: { once?: true; rule?: string; tool?: string }) {
+  if (e.once) return PERMISSION_OPTIONS.filter((o) => o.optionId !== 'always')
+  // An MCP server's tool reaches beyond the folder: trusting it does not cover the tool.
+  const mcpTool = !!e.tool && isMcpTool(e.tool)
+  const base = mcpTool ? PERMISSION_OPTIONS.filter((o) => o.optionId !== 'always') : PERMISSION_OPTIONS
+  if (!e.rule) return base
+  const label = ruleLabel(e.rule)
+  const name = mcpTool && e.rule === e.tool
+    ? 'Always allow this tool'
+    : `Always allow ${label.length > RULE_LABEL_MAX ? label.slice(0, RULE_LABEL_MAX - 1) + '…' : label}`
+  return [base[0], { optionId: 'rule', name, kind: 'allow_always' }, ...base.slice(1)]
+}
 
 const tail = (s: string) => s.slice(-OUTPUT_TAIL)
 
@@ -118,6 +140,8 @@ class UpdateMapper {
   private asks = new Set<string>()
   /** A live turn that a delivered prompt started is running. */
   private delivered = false
+  /** Your messages replayed so far: each carries its number, the turn `_localcode/rewind` names. */
+  private own = 0
 
   constructor(private readonly ctx: MapperContext) {}
 
@@ -134,7 +158,8 @@ class UpdateMapper {
         if (!ctx.live || e.from !== undefined) {
           ctx.send({
             sessionUpdate: 'user_message_chunk', content: textBlock(e.text),
-            ...(e.from !== undefined ? { _meta: { localcode: { from: e.from } } } : {}),
+            // Each replayed message of yours is a message of its own, even two in a row.
+            _meta: { localcode: e.from !== undefined ? { from: e.from } : { turn: this.own++ } },
           })
         }
         return
@@ -166,7 +191,11 @@ class UpdateMapper {
         ctx.send({
           ...this.callFields(e.id, e.tool, e.args), status: 'pending',
           ...(diff ? { content: [diffContent(diff, ctx.cwd())] } : {}),
-          _meta: { localcode: { dangerous: e.dangerous, reason: e.reason, ...(e.from !== undefined ? { from: e.from } : {}) } },
+          _meta: { localcode: {
+            dangerous: e.dangerous, reason: e.reason, ...(e.from !== undefined ? { from: e.from } : {}),
+            // The change in hunks: the answer's _meta.localcode.rejectHunks may leave some out.
+            ...(e.diff?.hunks ? { hunks: e.diff.hunks } : {}),
+          } },
         })
         if (ctx.live) ctx.ask(e)
         return
@@ -201,6 +230,12 @@ class UpdateMapper {
         })
         return
       }
+      case 'plan':
+        // ACP's plan: the whole list each time. todo_write has no priorities, so all are medium.
+        return ctx.send({
+          sessionUpdate: 'plan',
+          entries: e.entries.map((x) => ({ content: x.content, status: x.status, priority: 'medium' })),
+        })
       case 'done':
         // Calls the turn left open (denied, cancelled) will never finish.
         this.failOpen()
@@ -273,12 +308,20 @@ interface Live {
   cancels: number
 }
 
+/** The user's permission rules in `cfg`, every kind present. */
+function userRulesOf(cfg: AppConfig) {
+  const list = (v: unknown) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [])
+  return { allow: list(cfg.permissions?.allow), ask: list(cfg.permissions?.ask), deny: list(cfg.permissions?.deny) }
+}
+
 function settingsView(cfg: AppConfig) {
   return {
     groups: [...new Set(SETTINGS.map((d) => d.group))],
     settings: SETTINGS.map((d) => ({
       id: d.id, group: d.group, label: d.label, hint: d.hint, kind: d.kind, value: d.show(cfg),
       ...(d.id === 'trusted' ? { list: [...(cfg.trustedPaths ?? [])] } : {}),
+      // The user's own; a project's live in its .localcode/settings.json.
+      ...(d.id === 'permissions' ? { rules: userRulesOf(cfg) } : {}),
       ...(d.on ? { on: d.on(cfg) } : {}),
       ...(d.choices ? { choices: [...d.choices] } : {}),
       ...(d.step !== undefined ? { step: d.step } : {}),
@@ -312,8 +355,7 @@ function settingValue(id: string, value: unknown): string | number | boolean {
 
 async function modelList() {
   const llm = ConfigManager.getInstance().get().llm
-  const provider = llm.provider === 'ollama' ? LLMRouter.getOllamaProvider() : LLMRouter.getLMStudioProvider()
-  return { provider: llm.provider, current: llm.model, models: await provider.listModels(llm.baseURL) }
+  return { provider: llm.provider, current: llm.model, models: await LLMRouter.listModels(llm) }
 }
 
 function absoluteCwd(p: any): string {
@@ -431,6 +473,20 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
       ? { sessionUpdate: 'notice', severity, title: text }
       : { sessionUpdate: 'agent_thought_chunk', content: textBlock(text) }),
     ask: (params: any) => peer.request<any>('session/request_permission', params),
+    following: (sessionId: string, on: boolean) => peer.notify('_localcode/agents/following', { sessionId, following: on }),
+  }
+  /** A chat opened from a session still open in its terminal shows what comes in there, until you write in it. */
+  const followLive = (chat: AgentChat, session: ExternalSession, all: Update[]) => {
+    if (session.live) chat.follow((onNew, onEnd) => followExternalSession(session, all, onNew, onEnd))
+  }
+  /** session/load of an agent chat: one opened from a live terminal session takes its newer transcript and follows it. */
+  const reloadAgentChat = async (chat: AgentChat) => {
+    if (chat.imported && chat.remote && !chat.isFollowing) {
+      const found = await readExternalSession(chat.agent, chat.remote).catch(() => null)
+      if (found?.session.live && chat.refresh(found.updates, found.session.updatedAt)) followLive(chat, found.session, found.all)
+    }
+    chat.replay()
+    return {}
   }
   /** The agent chat `id`, opened from disk when it is not open yet; null when it is none. */
   const agentChat = (id: unknown): AgentChat | null => {
@@ -455,14 +511,18 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
     notices: () => !!clientCapabilities?.session?.notices,
     usageSize: () => contextSize(LLMRouter.forMode(cm().get().llm, session.mode)),
     ask: (e) => {
+      const options = permissionOptions(e)
       peer.request<any>('session/request_permission', {
         sessionId: session.id,
         toolCall: { toolCallId: e.id },
-        options: e.once ? PERMISSION_OPTIONS.filter((o) => o.optionId !== 'always') : PERMISSION_OPTIONS,
+        options,
       }).then(
         (r) => {
           const o = r?.outcome
-          session.answerPermission(e.id, o?.outcome === 'selected' && isChoice(o.optionId) ? o.optionId : 'deny')
+          const choice: PermissionChoice = o?.outcome === 'selected' && isChoice(o.optionId) ? o.optionId : 'deny'
+          // A rule the card did not offer is never stored: that answer allows once.
+          // Hunks the user left out (LocalCode's desktop app): the others are written; other clients send none.
+          session.answerPermission(e.id, choice === 'rule' && !options.some((x) => x.optionId === 'rule') ? 'allow' : choice, r?._meta?.localcode?.rejectHunks)
         },
         () => session.answerPermission(e.id, 'deny'),
       )
@@ -474,6 +534,8 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
     session.on('event', (e: ChatEvent) => live.mapper.push(e))
     live.presenceKey = presence.add(sessionTarget(session))
     sessions.set(session.id, live)
+    // A project chat's MCP servers start with it (a project's own only once allowed).
+    if (session.kind !== 'chat') mcp.ensure(session.cwd)
     return live
   }
 
@@ -536,7 +598,7 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
 
   peer.onRequest('session/load', (p: any) => {
     const chat = agentChat(p?.sessionId)
-    if (chat) { chat.replay(); return {} }
+    if (chat) return reloadAgentChat(chat)
     let live = typeof p?.sessionId === 'string' ? sessions.get(p.sessionId) : undefined
     const stored = !live && typeof p?.sessionId === 'string' ? loadChat(p.sessionId) : null
     // A chat comes back as a chat, with no folder to ask for.
@@ -579,7 +641,7 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
     for (const note of skipped) live.mapper.push({ kind: 'notice', text: note })
     const cmd = parseSlashCommand(text)
     let reason: StopReason
-    if (cmd && live.session.kind === 'chat' && cmd !== 'compact') {
+    if (cmd && live.session.kind === 'chat' && cmd !== 'compact' && cmd !== 'remember') {
       // /init, /review and /undo work on a project folder.
       live.session.commandReply(text.trim(), CHAT_REFUSAL)
       reason = 'end_turn'
@@ -590,8 +652,9 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
         reason = await runSlashCommand(cmd, {
           session: live.session,
           // The session sends it on as an agent message and keeps it for session/load.
-          say: (t) => live.session.commandReply(`/${cmd}`, t),
+          say: (t) => live.session.commandReply(cmd === 'remember' ? text.trim() : `/${cmd}`, t),
           signal: ctrl.signal,
+          input: text,
         })
       } finally {
         if (live.command === ctrl) live.command = null
@@ -632,7 +695,7 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
   peer.onRequest('_localcode/chats/list', () => {
     const open = new Map([...agentChats.values()].map((c) => [c.id, c.summary()]))
     const stored = listAgentChats().filter((c) => !open.has(c.id))
-    return [...listChats(), ...open.values(), ...stored].sort((a, b) => b.updatedAt - a.updatedAt)
+    return [...listChats().map(withWorktree), ...open.values(), ...stored].sort((a, b) => b.updatedAt - a.updatedAt)
   })
 
   // The agents the app can open chats with, and whether they are installed.
@@ -654,11 +717,11 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
     if (typeof p?.sessionId !== 'string') throw badParams('sessionId is required')
     const found = await readExternalSession(p.agent, p.sessionId)
     if (!found) throw fail(NOT_FOUND, 'That session is gone.')
-    const { session, updates } = found
+    const { session, updates, all } = found
     const known = importedId(p.agent, p.sessionId)
     if (known) {
       const chat = agentChat(known)!
-      chat.refresh(updates, session.updatedAt)
+      if (chat.refresh(updates, session.updatedAt)) followLive(chat, session, all)
       return chat.summary()
     }
     const id = newAgentChatId()
@@ -669,6 +732,7 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
     })
     agentChats.set(id, chat)
     chat.persist()
+    followLive(chat, session, all)
     return chat.summary()
   })
 
@@ -714,6 +778,13 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
   peer.onRequest('_localcode/settings/set', (p: any) => {
     const def = SETTINGS.find((d) => d.id === p?.id)
     if (!def) throw badParams(`Unknown setting: ${String(p?.id)}`)
+    if (def.id === 'permissions') {
+      // The whole set of the user's rules, as the client wants it now.
+      const rules = validateRules(p?.value)
+      if ('error' in rules) throw badParams(rules.error)
+      setUserRules(rules)
+      return settingsView(cm().get())
+    }
     if (def.id === 'trusted') {
       // Folders only get trusted through a permission answer; here they can only be removed.
       const current = cm().listTrusted()
@@ -729,6 +800,13 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
     def.set(cm(), settingValue(def.id, p?.value))
     if (def.id === 'hub') presence.refresh()
     return settingsView(cm().get())
+  })
+
+  // ── hooks: listed only; they are edited in the config files ──
+  peer.onRequest('_localcode/hooks/list', (p: any) => {
+    const cwd = p?.cwd
+    if (cwd !== undefined && cwd !== null && (typeof cwd !== 'string' || !isAbsolute(cwd))) throw badParams('cwd must be an absolute path')
+    return { ...hookViews(typeof cwd === 'string' ? cwd : null), userFile: cm().getConfigPath() }
   })
 
   // ── skills ──
@@ -864,6 +942,26 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
     return modelList()
   })
 
+  // Back to before one of your messages: the chat, the files, or both. dryRun only says what it
+  // would do. Files you changed since the agent did are kept unless overwrite.
+  peer.onRequest('_localcode/rewind', (p: any) => {
+    // A chat with another agent lives in that agent: LocalCode can neither take messages out of
+    // its memory nor knows what it changed on disk.
+    if (isAgentChatId(p?.sessionId)) throw badParams('Rewind is not available in chats with other agents.')
+    const live = need(p?.sessionId)
+    if (!Number.isInteger(p?.turn) || p.turn < 0) throw badParams('turn must be the number of one of your messages, from 0')
+    const mode = p?.mode ?? 'all'
+    if (!isRewindMode(mode)) throw badParams(`Unknown mode: ${String(mode)}. Use all, chat or files.`)
+    try {
+      if (p?.dryRun === true) return live.session.previewRewind(p.turn)
+      if (live.session.busy) throw new Error('Stop the running task first.')
+      live.command?.abort()
+      return live.session.rewind(p.turn, mode, { overwrite: p?.overwrite === true })
+    } catch (e: any) {
+      throw badParams(String(e?.message ?? e))
+    }
+  })
+
   // Only the changes of that chat: several chats share this process.
   peer.onRequest('_localcode/undo', (p: any) => {
     if (typeof p?.sessionId !== 'string') throw badParams('sessionId is required')
@@ -882,6 +980,47 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
       .map((x) => x.f)
   })
 
+  // ── MCP servers (src/mcp) ──
+  const mcpCwd = (p: any): string | null => {
+    if (p?.cwd === undefined || p.cwd === null) return null
+    if (typeof p.cwd !== 'string' || !isAbsolute(p.cwd)) throw badParams('cwd must be an absolute path')
+    return p.cwd
+  }
+  /** The servers of a folder (the user's only without one); starts what may run. */
+  const mcpList = (cwd: string | null) => {
+    mcp.ensure(cwd)
+    return { servers: mcp.list(cwd) }
+  }
+  peer.onRequest('_localcode/mcp/list', (p: any) => mcpList(mcpCwd(p)))
+  peer.onRequest('_localcode/mcp/set', (p: any) => {
+    const cwd = mcpCwd(p)
+    if (typeof p?.name !== 'string' || !p.name) throw badParams('name is required')
+    if (typeof p?.enabled !== 'boolean') throw badParams('enabled takes true or false')
+    const r = mcp.setEnabled(cwd, p.name, p.enabled)
+    if ('error' in r) throw badParams(r.error)
+    return mcpList(cwd)
+  })
+  peer.onRequest('_localcode/mcp/restart', (p: any) => {
+    const cwd = mcpCwd(p)
+    if (typeof p?.name !== 'string' || !p.name) throw badParams('name is required')
+    const r = mcp.restart(cwd, p.name)
+    if ('error' in r) throw badParams(r.error)
+    return mcpList(cwd)
+  })
+  const mcpChanged = () => peer.notify('_localcode/mcp/changed', {})
+  mcp.on('changed', mcpChanged)
+
+  // ── a chat on a branch of its own (src/acp/worktree.ts) ──
+  registerWorktree(peer, {
+    session: (id) => sessions.get(id)?.session ?? null,
+    isAgentChat: isAgentChatId,
+    moved: (session) => {
+      mcp.ensure(session.cwd)
+      const live = sessions.get(session.id)
+      if (live) commandsIfChanged(live)
+    },
+  })
+
   peer.onRequest('_localcode/update/check', () => checkForUpdate(getAppVersion(), { force: true }))
 
   peer.onRequest('_localcode/info', () => ({
@@ -895,6 +1034,8 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
     if (shut) return
     shut = true
     presence.off('changed', agentsChanged)
+    mcp.off('changed', mcpChanged)
+    void mcp.stopAll()
     for (const chat of agentChats.values()) chat.dispose()
     agentChats.clear()
     for (const live of sessions.values()) {
