@@ -3,7 +3,7 @@
 // needed: everything here works without one.
 
 import { describe, it, expect, afterEach } from 'vitest'
-import { existsSync, readFileSync, mkdirSync, mkdtempSync, writeFileSync } from 'fs'
+import { existsSync, readFileSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'fs'
 import { createServer, type Server } from 'http'
 import { tmpdir } from 'os'
 import { basename, join } from 'path'
@@ -16,6 +16,8 @@ const start = async (opts: ConstructorParameters<typeof Session>[0] = {}) => {
   const s = new Session(opts)
   sessions.push(s)
   await s.until((t) => /Ask anything/.test(t))
+  // The prompt can be drawn a moment before it takes keys; on a slow CI runner the first keys were lost.
+  await s.wait(300)
   return s
 }
 
@@ -155,6 +157,8 @@ describe.skipIf(!existsSync(join(ROOT, 'dist', 'localcode.js')))('tui', () => {
   it('runs the highlighted slash command on enter', async () => {
     const s = await start()
     await s.type('/doc')
+    // Enter only once the list has filtered to /doctor, or a slow runner runs the first match instead.
+    await s.until((t) => /\/doctor/.test(t))
     s.key(KEY.enter)
     await s.until((t) => /Node\.js/.test(t) && /Not reachable/.test(t))
   }, 20000)
@@ -341,7 +345,9 @@ describe.skipIf(!existsSync(join(ROOT, 'dist', 'localcode.js')))('tui', () => {
     await s.type('y')
     await eventually(async () => (await hub.read(agent.id)).state === 'done')
     const foreign = (await hub.list()).find((a) => a.kind === 'foreign')!
-    expect(foreign).toMatchObject({ name: 'claude', cwd })
+    // macOS reports the temp folder under /private (a symlink), so compare real paths.
+    expect(foreign).toMatchObject({ name: 'claude' })
+    expect(realpathSync(foreign.cwd)).toBe(realpathSync(cwd))
     // The chat's turn is over; the request still reaches its human.
     const answered = hub.prompt(foreign.id, 'needs-permission', { from: 'Tester', waitMs: 20000 })
     t = await s.until((x) => /claude wants to: Edit README\.md/.test(x), 15000)
