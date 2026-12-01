@@ -1,5 +1,48 @@
 # Changelog
 
+## [0.11.0](https://github.com/LocalCode-AI/LocalCode/compare/localcode-agent-v0.10.0...localcode-agent-v0.11.0) (2026-12-01)
+
+
+### ✨ Features
+
+* **agents:** `localcode agents list|send|read|wait` lets other tools and agents message LocalCode sessions, and `localcode agents install-skill` teaches Claude Code, Codex and others how ([91a1d52](https://github.com/LocalCode-AI/LocalCode/commit/91a1d5267d9f794404ef456d70521f85af0f08f9))
+* **agents:** LocalCode can start Claude Code, Codex, Gemini CLI or opencode with agent_start or `localcode agents start`; their permission requests always come to you ([91a1d52](https://github.com/LocalCode-AI/LocalCode/commit/91a1d5267d9f794404ef456d70521f85af0f08f9))
+* **agents:** LocalCode sessions on one computer can talk to each other: agents_list, agent_send and agent_read for the model, and the "Talk to other agents" setting ([91a1d52](https://github.com/LocalCode-AI/LocalCode/commit/91a1d5267d9f794404ef456d70521f85af0f08f9))
+* desktop app support: `localcode acp` runs LocalCode as an Agent Client Protocol agent for the desktop app and for editors like Zed ([91a1d52](https://github.com/LocalCode-AI/LocalCode/commit/91a1d5267d9f794404ef456d70521f85af0f08f9))
+* quick chats without a project folder, with no file or shell access, for the desktop app's Chat area ([91a1d52](https://github.com/LocalCode-AI/LocalCode/commit/91a1d5267d9f794404ef456d70521f85af0f08f9))
+* **skills:** /skills lists your skills and switches them on or off ([91a1d52](https://github.com/LocalCode-AI/LocalCode/commit/91a1d5267d9f794404ef456d70521f85af0f08f9))
+* **skills:** Agent Skills: LocalCode finds SKILL.md folders in ~/.localcode/skills, ~/.agents/skills and trusted projects, offers them to the model and runs them with /skill-name ([91a1d52](https://github.com/LocalCode-AI/LocalCode/commit/91a1d5267d9f794404ef456d70521f85af0f08f9))
+
+
+### 🐛 Bug Fixes
+
+* `[@path](https://github.com/path)` in another agent's message is no longer opened as an attachment ([91a1d52](https://github.com/LocalCode-AI/LocalCode/commit/91a1d5267d9f794404ef456d70521f85af0f08f9))
+* `web_fetch` keeps Chrome's sandbox on (except when running as root on Linux) ([91a1d52](https://github.com/LocalCode-AI/LocalCode/commit/91a1d5267d9f794404ef456d70521f85af0f08f9))
+* A message from another agent never uses your folder trust: every step that changes files or runs commands asks you, with allow or deny only ([91a1d52](https://github.com/LocalCode-AI/LocalCode/commit/91a1d5267d9f794404ef456d70521f85af0f08f9))
+* A permission card that opens while you type no longer takes your keys: y, t and n wait a moment and ignore a held key ([91a1d52](https://github.com/LocalCode-AI/LocalCode/commit/91a1d5267d9f794404ef456d70521f85af0f08f9))
+* Agent names, folders and other agents' messages are cleaned of control characters before LocalCode shows them ([91a1d52](https://github.com/LocalCode-AI/LocalCode/commit/91a1d5267d9f794404ef456d70521f85af0f08f9))
+* Chat titles are cut at a word instead of in the middle of one ([91a1d52](https://github.com/LocalCode-AI/LocalCode/commit/91a1d5267d9f794404ef456d70521f85af0f08f9))
+* In a folder you have not trusted, `/lsp` and `lsp_check` no longer run the project's own programs (npx, ./gradlew, bundle exec, build scripts) ([91a1d52](https://github.com/LocalCode-AI/LocalCode/commit/91a1d5267d9f794404ef456d70521f85af0f08f9))
+* In a folder you have not trusted, `lsp_hover` and `lsp_definition` no longer start language servers that can run project code ([91a1d52](https://github.com/LocalCode-AI/LocalCode/commit/91a1d5267d9f794404ef456d70521f85af0f08f9))
+* Running the project's tests (`run_tests`) now asks first, unless you trust the folder ([91a1d52](https://github.com/LocalCode-AI/LocalCode/commit/91a1d5267d9f794404ef456d70521f85af0f08f9))
+* Security: the URL in `web_fetch`, the git tool arguments and `lsp_check` paths no longer go through a shell, closing the command injection in 0.10.0 ([91a1d52](https://github.com/LocalCode-AI/LocalCode/commit/91a1d5267d9f794404ef456d70521f85af0f08f9))
+* Settings changed in the terminal and in the desktop app no longer overwrite each other ([91a1d52](https://github.com/LocalCode-AI/LocalCode/commit/91a1d5267d9f794404ef456d70521f85af0f08f9))
+* Stopping a turn from the desktop app also stops the shell command it started and its child processes ([91a1d52](https://github.com/LocalCode-AI/LocalCode/commit/91a1d5267d9f794404ef456d70521f85af0f08f9))
+* The skill catalog stays within a size budget, so many skills no longer flood a small model's context ([91a1d52](https://github.com/LocalCode-AI/LocalCode/commit/91a1d5267d9f794404ef456d70521f85af0f08f9))
+
+
+### 📖 Documentation
+
+* LocalCode now lives at github.com/LocalCode-AI/LocalCode; install links, the update check and the README point there ([7a1b7c2](https://github.com/LocalCode-AI/LocalCode/commit/7a1b7c25d8c39463b9197ef69393122016aba9a1))
+* The README covers skills, `localcode acp`, `localcode agents`, the "Talk to other agents" setting and quick chats ([91a1d52](https://github.com/LocalCode-AI/LocalCode/commit/91a1d5267d9f794404ef456d70521f85af0f08f9))
+* vscode-extension is no longer part of this repository ([91a1d52](https://github.com/LocalCode-AI/LocalCode/commit/91a1d5267d9f794404ef456d70521f85af0f08f9))
+
+
+### 🔧 Under the hood
+
+* LocalCode now needs Node.js 20 or newer ([91a1d52](https://github.com/LocalCode-AI/LocalCode/commit/91a1d5267d9f794404ef456d70521f85af0f08f9))
+* Tests now run on Linux and macOS with Node 20 and 22 ([91a1d52](https://github.com/LocalCode-AI/LocalCode/commit/91a1d5267d9f794404ef456d70521f85af0f08f9))
+
 ## [0.10.0](https://github.com/lsheasel/LocalCode/compare/localcode-agent-v0.9.0...localcode-agent-v0.10.0) (2026-11-25)
 
 
