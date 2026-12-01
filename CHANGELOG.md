@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.12.1](https://github.com/LocalCode-AI/LocalCode/compare/localcode-agent-v0.12.0...localcode-agent-v0.12.1) (2026-12-01)
+
+
+### 🐛 Bug Fixes
+
+* Steps of a session found on this computer show paths inside its project folder as the project sees them (src/app.ts) instead of the full path ([cf192a7](https://github.com/LocalCode-AI/LocalCode/commit/cf192a77375df1895c1cd6bd1e02e0c14179d0be))
+
 ## [0.12.0](https://github.com/LocalCode-AI/LocalCode/compare/localcode-agent-v0.11.0...localcode-agent-v0.12.0) (2026-12-01)
 
 
