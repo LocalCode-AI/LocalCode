@@ -3,7 +3,7 @@
 // way a user would see it. Each session gets its own home directory, so the
 // user's ~/.localcode is never touched.
 
-import { mkdtempSync, mkdirSync, writeFileSync } from 'fs'
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join, resolve } from 'path'
 import { spawn, IPty } from 'node-pty'
@@ -11,6 +11,13 @@ import xterm from '@xterm/headless'
 
 const { Terminal } = xterm
 export const ROOT = resolve(__dirname, '..', '..')
+
+// node-pty 1.1 ships its macOS spawn-helper without the execute bit after an npm
+// install, and every spawn then fails with "posix_spawnp failed". Restore it.
+if (process.platform === 'darwin') {
+  const helper = join(ROOT, 'node_modules', 'node-pty', 'prebuilds', `darwin-${process.arch}`, 'spawn-helper')
+  try { if (existsSync(helper)) chmodSync(helper, 0o755) } catch { /* read-only install: the spawn error below says enough */ }
+}
 const ENTRY = join(ROOT, 'dist', 'localcode.js')
 
 export const KEY = {
