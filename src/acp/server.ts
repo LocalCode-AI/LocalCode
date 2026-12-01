@@ -23,6 +23,9 @@ import { fuzzyScore } from '../shared/utils'
 import { getAppVersion } from '../shared/version'
 import { reservedCommands, enabledSkills, discoverSkills, readSkill, isEditableSkill, saveSkill, deleteSkill } from '../skills/skills'
 import { CHAT_REFUSAL } from '../agent/AgentRuntime'
+import { isForeignKind, unknownKind } from '../hub/foreign'
+import { AgentChat, agentKinds, deleteAgentChat, findImportedChat, isAgentChatId, listAgentChats, loadAgentChat, newAgentChatId } from './agentChats'
+import { listExternalSessions, readExternalSession } from './externalSessions'
 import { ACP_COMMANDS, parseSlashCommand, runSlashCommand } from './commands'
 import { RPC, RpcPeer } from './rpc'
 import { acpToolKind, acpToolTitle } from './toolKinds'
@@ -419,6 +422,29 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
 
   const update = (sessionId: string, u: Update) => peer.notify('session/update', { sessionId, update: u })
 
+  // Chats with Claude Code, Codex and the other agents, by chat id.
+  const agentChats = new Map<string, AgentChat>()
+  const agentHost = {
+    update: (sessionId: string, u: Update) => update(sessionId, u),
+    turn: (sessionId: string, state: 'start' | 'end') => peer.notify('_localcode/turn', { sessionId, state }),
+    notice: (sessionId: string, severity: 'info' | 'error', text: string) => update(sessionId, clientCapabilities?.session?.notices
+      ? { sessionUpdate: 'notice', severity, title: text }
+      : { sessionUpdate: 'agent_thought_chunk', content: textBlock(text) }),
+    ask: (params: any) => peer.request<any>('session/request_permission', params),
+  }
+  /** The agent chat `id`, opened from disk when it is not open yet; null when it is none. */
+  const agentChat = (id: unknown): AgentChat | null => {
+    if (!isAgentChatId(id)) return null
+    let chat = agentChats.get(id)
+    if (!chat) {
+      const stored = loadAgentChat(id)
+      if (!stored) throw fail(NOT_FOUND, `Session not found: ${id}`)
+      chat = new AgentChat(id, stored.agent, stored.cwd, agentHost, presence, stored)
+      agentChats.set(id, chat)
+    }
+    return chat
+  }
+
   const mapper = (session: ChatSession, live: boolean) => new UpdateMapper({
     sessionId: session.id,
     // A chat's scratch folder is never shown to the client.
@@ -486,6 +512,16 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
   })
 
   peer.onRequest('session/new', (p: any) => {
+    const agent = p?._meta?.localcode?.agent
+    if (agent !== undefined) {
+      if (!isForeignKind(agent)) throw badParams(unknownKind(String(agent)))
+      const id = newAgentChatId()
+      const chat = new AgentChat(id, agent, absoluteCwd(p), agentHost, presence)
+      agentChats.set(id, chat)
+      // After the reply, so a failure to start lands in a chat the client knows.
+      setImmediate(() => chat.warmUp())
+      return { sessionId: id, modes: { currentModeId: 'build', availableModes: MODES.filter((m) => m.id === 'build') } }
+    }
     const kind = sessionKind(p)
     // A chat has no folder: any cwd sent with it is ignored.
     const live = open(createSession(kind === 'chat' ? { kind } : { cwd: absoluteCwd(p) }))
@@ -499,6 +535,8 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
   })
 
   peer.onRequest('session/load', (p: any) => {
+    const chat = agentChat(p?.sessionId)
+    if (chat) { chat.replay(); return {} }
     let live = typeof p?.sessionId === 'string' ? sessions.get(p.sessionId) : undefined
     const stored = !live && typeof p?.sessionId === 'string' ? loadChat(p.sessionId) : null
     // A chat comes back as a chat, with no folder to ask for.
@@ -523,6 +561,15 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
   })
 
   peer.onRequest('session/prompt', async (p: any) => {
+    const chat = agentChat(p?.sessionId)
+    if (chat) {
+      if (!Array.isArray(p?.prompt)) throw badParams('prompt is required')
+      try {
+        return { stopReason: await chat.prompt(p.prompt) }
+      } catch (e: any) {
+        throw fail(RPC.INTERNAL, String(e?.message ?? e))
+      }
+    }
     const live = need(p?.sessionId)
     if (!live.commandsSent) sendCommands(live)
     const cancels = live.cancels
@@ -558,6 +605,7 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
   })
 
   peer.onNotification('session/cancel', (p: any) => {
+    if (isAgentChatId(p?.sessionId)) { agentChats.get(p.sessionId)?.cancel(); return }
     const live = typeof p?.sessionId === 'string' ? sessions.get(p.sessionId) : undefined
     if (!live) return
     live.cancels++
@@ -566,6 +614,10 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
   })
 
   peer.onRequest('session/set_mode', (p: any) => {
+    if (agentChat(p?.sessionId)) {
+      if (p?.modeId !== 'build') throw badParams('This agent has no LocalCode modes.')
+      return {}
+    }
     const live = need(p?.sessionId)
     if (!isMode(p?.modeId)) throw badParams(`Unknown mode: ${String(p?.modeId)}`)
     if (live.session.kind === 'chat' && p.modeId !== live.session.mode) throw badParams('A chat has no modes.')
@@ -577,10 +629,58 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
 
   // ── LocalCode extensions ───────────────────────────────────────────────────
 
-  peer.onRequest('_localcode/chats/list', () => listChats())
+  peer.onRequest('_localcode/chats/list', () => {
+    const open = new Map([...agentChats.values()].map((c) => [c.id, c.summary()]))
+    const stored = listAgentChats().filter((c) => !open.has(c.id))
+    return [...listChats(), ...open.values(), ...stored].sort((a, b) => b.updatedAt - a.updatedAt)
+  })
+
+  // The agents the app can open chats with, and whether they are installed.
+  peer.onRequest('_localcode/agents/kinds', () => agentKinds())
+
+  /** The open or stored chat opened from this terminal session, if any. */
+  const importedId = (agent: string, remote: string): string | null => {
+    for (const c of agentChats.values()) if (c.agent === agent && c.imported && c.remote === remote) return c.id
+    return findImportedChat(agent as never, remote)?.id ?? null
+  }
+
+  // Sessions of Claude Code and Codex that ran in a terminal, with the chat each was opened as.
+  peer.onRequest('_localcode/agents/sessions', () =>
+    listExternalSessions().map((s) => ({ ...s, chatId: importedId(s.agent, s.sessionId) })))
+
+  // Opens a terminal session as a chat (or the chat it was opened as before) and returns its summary.
+  peer.onRequest('_localcode/agents/open', async (p: any) => {
+    if (!isForeignKind(p?.agent)) throw badParams(unknownKind(String(p?.agent)))
+    if (typeof p?.sessionId !== 'string') throw badParams('sessionId is required')
+    const found = await readExternalSession(p.agent, p.sessionId)
+    if (!found) throw fail(NOT_FOUND, 'That session is gone.')
+    const { session, updates } = found
+    const known = importedId(p.agent, p.sessionId)
+    if (known) {
+      const chat = agentChat(known)!
+      chat.refresh(updates, session.updatedAt)
+      return chat.summary()
+    }
+    const id = newAgentChatId()
+    const now = Date.now()
+    const chat = new AgentChat(id, p.agent, session.cwd, agentHost, presence, {
+      version: 1, id, agent: p.agent, title: session.title, cwd: session.cwd, createdAt: now, updatedAt: session.updatedAt,
+      remoteSessionId: session.sessionId, updates, importedAt: now, appTurns: 0,
+    })
+    agentChats.set(id, chat)
+    chat.persist()
+    return chat.summary()
+  })
 
   peer.onRequest('_localcode/chats/delete', (p: any) => {
     if (typeof p?.id !== 'string') throw badParams('id is required')
+    if (isAgentChatId(p.id)) {
+      const chat = agentChats.get(p.id)
+      agentChats.delete(p.id)
+      chat?.dispose({ save: false })
+      if (!deleteAgentChat(p.id) && !chat) throw fail(NOT_FOUND, `Chat not found: ${p.id}`)
+      return {}
+    }
     const live = sessions.get(p.id)
     if (live) {
       // dispose() stops the turn without saving, so the file stays deleted.
@@ -598,6 +698,7 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
 
   peer.onRequest('_localcode/chats/rename', (p: any) => {
     if (typeof p?.id !== 'string' || typeof p?.title !== 'string') throw badParams('id and title are required')
+    if (isAgentChatId(p.id)) { agentChat(p.id)!.rename(p.title); return {} }
     const live = sessions.get(p.id)
     if (live) {
       live.session.title = p.title
@@ -708,6 +809,10 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
       const id = presence.agentId(live.presenceKey)
       if (id) self[sessionId] = id
     }
+    for (const chat of agentChats.values()) {
+      const id = chat.hubId()
+      if (id) self[chat.id] = id
+    }
     return { agents, self }
   })
 
@@ -790,6 +895,8 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
     if (shut) return
     shut = true
     presence.off('changed', agentsChanged)
+    for (const chat of agentChats.values()) chat.dispose()
+    agentChats.clear()
     for (const live of sessions.values()) {
       live.command?.abort()
       live.session.cancel()

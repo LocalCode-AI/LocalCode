@@ -124,6 +124,8 @@ Your LocalCode chats can message each other, and so can Claude Code, Codex and o
 
 `localcode acp` runs LocalCode as an [Agent Client Protocol](https://agentclientprotocol.com) agent over stdio. The LocalCode desktop app runs on it, and editors that speak ACP, such as Zed, can use it too. The desktop app also has quick chats: no project folder, just questions, answers and web searches. A quick chat never touches your files.
 
+The desktop app can also chat with Claude Code, Codex, Gemini CLI and opencode. LocalCode starts each one through its ACP adapter in the folder you pick and passes the chat on. Its permission questions come to you, and the chat stays in your list. Other agents on your computer can message it too, and it can message them: every agent LocalCode starts gets `agents_list`, `agent_send` and `agent_read` as its own tools (`localcode agents mcp`), so Claude Code can ask Codex for a review and get the answer back. The desktop app also finds every Claude Code and Codex session on your computer, from the terminal, the desktop apps or an editor, and opens any of them as a chat.
+
 ### Everything one keystroke away
 
 `ctrl+p` searches commands, models, saved sessions and files in one list. `?` shows every shortcut. Sessions save automatically, and `localcode --continue` picks up where you left off.

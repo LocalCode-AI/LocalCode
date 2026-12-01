@@ -5,6 +5,9 @@
 // "die" streams a chunk and exits in the middle of the prompt.
 // FAKE_ACP_PID_FILE: where to write its pid. FAKE_ACP_STUBBORN=1: it ignores the
 // end of its input (only a kill ends it), like an adapter whose CLI lingers.
+// FAKE_ACP_LOAD=1: it can load a session (it replays one chunk, "replayed").
+// "mcpservers" answers with the MCP servers session/new gave it, as JSON.
+// "slow" answers after 400 ms, or "stopped" when it is cancelled first.
 import { writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 
@@ -13,6 +16,9 @@ if (process.env.FAKE_ACP_PID_FILE) writeFileSync(process.env.FAKE_ACP_PID_FILE, 
 let nextId = 1
 const waiting = new Map()
 let cwd = ''
+let mcpServers = []
+let cancel = () => {}
+const canLoad = process.env.FAKE_ACP_LOAD === '1'
 const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n')
 const request = (method, params) => new Promise((resolve) => {
   const id = nextId++
@@ -50,10 +56,20 @@ async function prompt(p) {
     setTimeout(() => process.exit(3), 50)
     return new Promise(() => {})
   }
+  if (text.includes('mcpservers')) {
+    chunk(p.sessionId, JSON.stringify(mcpServers))
+    return { stopReason: 'end_turn' }
+  }
   if (text.includes('whoami')) {
     chunk(p.sessionId, cwd + '|')
     chunk(p.sessionId, process.env.LOCALCODE_AGENT_NAME ?? '')
     return { stopReason: 'end_turn' }
+  }
+  if (text.includes('slow')) {
+    return new Promise((resolve) => {
+      const t = setTimeout(() => { chunk(p.sessionId, 'slow done'); resolve({ stopReason: 'end_turn' }) }, 400)
+      cancel = () => { clearTimeout(t); resolve({ stopReason: 'cancelled' }) }
+    })
   }
   chunk(p.sessionId, 'Got: ')
   chunk(p.sessionId, text)
@@ -72,9 +88,17 @@ rl.on('line', async (line) => {
   }
   switch (msg.method) {
     case 'initialize':
-      return send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } })
+      return send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: canLoad }, authMethods: [] } })
+    case 'session/load':
+      if (!canLoad) return send({ id: msg.id, error: { code: -32601, message: 'Method not found: session/load' } })
+      cwd = msg.params.cwd
+      chunk(msg.params.sessionId, 'replayed')
+      return send({ id: msg.id, result: null })
+    case 'session/cancel':
+      return cancel()
     case 'session/new':
       cwd = msg.params.cwd
+      mcpServers = msg.params.mcpServers ?? []
       return send({ id: msg.id, result: { sessionId: 'fake-session' } })
     case 'session/prompt':
       return send({ id: msg.id, result: await prompt(msg.params) })

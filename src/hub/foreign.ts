@@ -12,6 +12,7 @@ import { RpcPeer } from '../acp/rpc'
 import { killTree } from '../agent/tools/shell'
 import { ConfigManager } from '../config/ConfigManager'
 import { fromAgent } from '../shared/prompts'
+import { hubMcpServer } from './mcp'
 import { Presence, type PresenceTarget } from './presence'
 import type { PermissionAsk } from './types'
 
@@ -65,7 +66,7 @@ export interface StartOptions {
 const isFile = (p: string) => { try { return statSync(p).isFile() } catch { return false } }
 
 /** The program `command` runs, found on PATH (with Windows' .cmd/.exe endings); null when missing. */
-function findProgram(command: string): string | null {
+export function findProgram(command: string): string | null {
   const win = process.platform === 'win32'
   const exts = win ? (process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean) : []
   // On Windows a name without an ending is never the program: `npx` next to npx.cmd is a shell script.
@@ -82,7 +83,7 @@ function findProgram(command: string): string | null {
 /** One argument on a cmd.exe command line. */
 const cmdQuote = (a: string) => (/^[\w@+=:,./\\-]+$/.test(a) ? a : `"${a.replace(/"/g, '""')}"`)
 
-function launch(program: string, args: string[], cwd: string, env: NodeJS.ProcessEnv): ChildProcess {
+export function launch(program: string, args: string[], cwd: string, env: NodeJS.ProcessEnv): ChildProcess {
   const win = process.platform === 'win32'
   // Its own process group on POSIX, so killTree takes the whole tree.
   const opts = { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'], windowsHide: true, detached: !win }
@@ -93,7 +94,7 @@ function launch(program: string, args: string[], cwd: string, env: NodeJS.Proces
 }
 
 /** A title from the agent as one short line: it ends up on a permission card. */
-function oneLine(s: string): string {
+export function oneLine(s: string): string {
   const t = s.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').replace(/\s+/g, ' ').trim()
   return t.length > TITLE_MAX ? t.slice(0, TITLE_MAX - 1).trimEnd() + '…' : t
 }
@@ -104,7 +105,8 @@ const delay = (ms: number) => new Promise<void>((r) => { setTimeout(r, ms).unref
 
 // ── Running agents ──────────────────────────────────────────────────────────
 
-const running = new Set<ForeignAgent>()
+/** Everything this process started that must not outlive it. */
+const running = new Set<{ kill(): void; stop?(): Promise<void> }>()
 /** Names taken by agents of this process, lower case, so two starts at once never pick the same. */
 const reserved = new Set<string>()
 let exitHook = false
@@ -121,7 +123,7 @@ export function exitOnSignals(): void {
 }
 
 /** The agents live as long as this process: their trees go with it. */
-function track(a: ForeignAgent): void {
+export function track(a: { kill(): void; stop?(): Promise<void> }): void {
   running.add(a)
   if (exitHook) return
   exitHook = true
@@ -129,13 +131,18 @@ function track(a: ForeignAgent): void {
   exitOnSignals()
 }
 
+export function untrack(a: { kill(): void }): void { running.delete(a as never) }
+
 /** Stops every foreign agent this process started. */
 export async function stopAllForeign(): Promise<void> {
-  await Promise.all([...running].map((a) => a.stop()))
+  await Promise.all([...running].map((a) => (a.stop ? a.stop() : a.kill())))
 }
 
+/** Gives back a name reserveName handed out. */
+export function releaseName(name: string): void { reserved.delete(name.toLowerCase()) }
+
 /** The kind's name, or "claude 2" and so on when another agent on the hub has it. */
-async function reserveName(kind: ForeignKind, presence: Presence): Promise<string> {
+export async function reserveName(kind: ForeignKind, presence: Presence): Promise<string> {
   const taken = new Set([...(await presence.list()).map((a) => a.name.toLowerCase()), ...reserved])
   let name: string = kind
   for (let n = 2; taken.has(name); n++) name = `${kind} ${n}`
@@ -225,7 +232,9 @@ export class ForeignAgent extends EventEmitter {
           clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
           clientInfo: { name: 'localcode', title: 'LocalCode' },
         })
-        const s = await this.peer.request<{ sessionId?: unknown }>('session/new', { cwd: this.cwd, mcpServers: [] })
+        // It gets agents_list, agent_send and agent_read as its own tools, under its hub name.
+        const mcp = hubMcpServer(this.name)
+        const s = await this.peer.request<{ sessionId?: unknown }>('session/new', { cwd: this.cwd, mcpServers: mcp ? [mcp] : [] })
         if (typeof s?.sessionId !== 'string' || !s.sessionId) throw new Error('it opened no session.')
         this.sessionId = s.sessionId
         if (this.gone) throw new Error(this.ended ?? 'it stopped.')
@@ -264,7 +273,7 @@ export class ForeignAgent extends EventEmitter {
   private shutdown(): void {
     if (this.gone) return
     this.gone = true
-    running.delete(this)
+    untrack(this)
     reserved.delete(this.name.toLowerCase())
     this.life.abort()
     const stopped = new Error(`${this.name} stopped.`)

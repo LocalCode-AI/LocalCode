@@ -22,6 +22,7 @@ const USAGE = `Usage:
   localcode agents wait <id|name> [--timeout <s>]
   localcode agents install-skill [--dir <path>] [--force]
   localcode agents start <claude|codex|gemini|opencode> [--cwd <dir>]
+  localcode agents mcp          (the hub as an MCP server on stdio, for agents)
 `
 
 interface Io {
@@ -184,6 +185,11 @@ async function run(args: string[], io: Io): Promise<void> {
   const p = parse(rest, sub === 'send' ? 1 : Infinity)
   const need = (n: number, what: string) => { if (p.positional.length < n) throw new CliExit(1, `Missing ${what}.\n${USAGE}`) }
   switch (sub) {
+    case 'mcp': {
+      // stdout carries the protocol now: nothing else may write to it.
+      const { runHubMcp } = await import('./mcp')
+      return runHubMcp(process.stdin, process.stdout)
+    }
     case 'list':
       return withHub(async (c) => {
         const list = await guard(c.list())
