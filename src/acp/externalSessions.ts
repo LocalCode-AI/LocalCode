@@ -197,9 +197,20 @@ const KIND: Record<string, string> = {
   shell: 'execute', exec_command: 'execute', apply_patch: 'edit', read_file: 'read', web_search: 'fetch',
 }
 
+/** A path inside the session's folder as the project sees it (src/app.ts); others as they are. */
+export function inFolder(p: string, cwd: string): string {
+  if (!cwd) return p
+  const norm = (x: string) => x.replace(/\\/g, '/').replace(/\/+$/, '')
+  const a = norm(p), base = norm(cwd)
+  const win = /^[a-z]:\//i.test(base)
+  const same = win ? a.toLowerCase().startsWith(base.toLowerCase() + '/') : a.startsWith(base + '/')
+  return same ? a.slice(base.length + 1) : p
+}
+
 /** "Read src/app.ts", "Bash npm test": the tool and the one argument that says what it did. */
-function toolTitle(name: string, input: any): string {
-  const arg = input?.file_path ?? input?.notebook_path ?? input?.path ?? input?.command ?? input?.pattern ?? input?.url ?? input?.query ?? input?.description
+function toolTitle(name: string, input: any, cwd = ''): string {
+  const path = input?.file_path ?? input?.notebook_path ?? input?.path
+  const arg = typeof path === 'string' ? inFolder(path, cwd) : input?.command ?? input?.pattern ?? input?.url ?? input?.query ?? input?.description
   const a = Array.isArray(arg) ? arg.join(' ') : typeof arg === 'string' ? arg : ''
   return a ? `${name} ${oneLine(a).slice(0, 160)}` : name
 }
@@ -220,7 +231,7 @@ const resultText = (c: unknown): string => typeof c === 'string' ? c
 
 const text = (t: string) => ({ type: 'text', text: t })
 
-async function claudeTranscript(path: string, live: boolean): Promise<Update[]> {
+async function claudeTranscript(path: string, live: boolean, cwd: string): Promise<Update[]> {
   const out: Update[] = []
   const rl = createInterface({ input: createReadStream(path, { encoding: 'utf8' }), crlfDelay: Infinity })
   for await (const line of rl) {
@@ -247,7 +258,7 @@ async function claudeTranscript(path: string, live: boolean): Promise<Update[]> 
         else if (b?.type === 'tool_use' && typeof b.id === 'string') {
           const name = String(b.name ?? 'tool')
           const content = toolContent(name, b.input)
-          out.push({ sessionUpdate: 'tool_call', toolCallId: b.id, title: toolTitle(name, b.input), kind: KIND[name] ?? 'other', status: 'in_progress', ...(content ? { content } : {}) })
+          out.push({ sessionUpdate: 'tool_call', toolCallId: b.id, title: toolTitle(name, b.input, cwd), kind: KIND[name] ?? 'other', status: 'in_progress', ...(content ? { content } : {}) })
         }
       }
     }
@@ -268,7 +279,7 @@ function closeOpen(out: Update[], live: boolean): Update[] {
 
 // ── Codex ────────────────────────────────────────────────────────────────────
 
-function codexFiles(now: number): Array<{ path: string; mtime: number; size: number }> {
+function codexFiles(): Array<{ path: string; mtime: number; size: number }> {
   const root = join(codexDir(), 'sessions')
   const out: Array<{ path: string; mtime: number; size: number }> = []
   const walk = (dir: string, depth: number) => {
@@ -297,7 +308,7 @@ function codexUserText(p: any): string | null {
 
 function codexSessions(now: number): ExternalSession[] {
   const out: ExternalSession[] = []
-  for (const f of codexFiles(now)) {
+  for (const f of codexFiles()) {
     if (out.length >= PER_AGENT) break
     const s = summary(f, () => {
       const { head } = peek(f.path, f.size)
@@ -317,7 +328,7 @@ function codexSessions(now: number): ExternalSession[] {
   return out
 }
 
-async function codexTranscript(path: string, live: boolean): Promise<Update[]> {
+async function codexTranscript(path: string, live: boolean, cwd: string): Promise<Update[]> {
   const out: Update[] = []
   const rl = createInterface({ input: createReadStream(path, { encoding: 'utf8' }), crlfDelay: Infinity })
   for await (const line of rl) {
@@ -335,7 +346,7 @@ async function codexTranscript(path: string, live: boolean): Promise<Update[]> {
     } else if ((p.type === 'function_call' || p.type === 'custom_tool_call' || p.type === 'local_shell_call') && typeof p.call_id === 'string') {
       const name = String(p.name ?? (p.type === 'local_shell_call' ? 'shell' : 'tool'))
       const input = typeof p.arguments === 'string' ? parse(p.arguments) ?? { command: p.arguments } : p.action ?? p.input ?? {}
-      out.push({ sessionUpdate: 'tool_call', toolCallId: p.call_id, title: toolTitle(name, input), kind: KIND[name] ?? 'other', status: 'in_progress' })
+      out.push({ sessionUpdate: 'tool_call', toolCallId: p.call_id, title: toolTitle(name, input, cwd), kind: KIND[name] ?? 'other', status: 'in_progress' })
     } else if ((p.type === 'function_call_output' || p.type === 'custom_tool_call_output') && typeof p.call_id === 'string') {
       const raw = typeof p.output === 'string' ? (parse(p.output)?.output ?? p.output) : resultText(p.output)
       const t = String(raw ?? '')
@@ -366,8 +377,8 @@ function fileOf(agent: ForeignKind, sessionId: string): string | null {
     return null
   }
   if (agent === 'codex') {
-    for (const f of codexFiles(Date.now())) if (f.path.endsWith(`${sessionId}.jsonl`)) return f.path
-    for (const f of codexFiles(Date.now())) {
+    for (const f of codexFiles()) if (f.path.endsWith(`${sessionId}.jsonl`)) return f.path
+    for (const f of codexFiles()) {
       const o = parse(peek(f.path, f.size).head[0] ?? '')
       if (o?.type === 'session_meta' && o.payload?.id === sessionId) return f.path
     }
@@ -380,6 +391,6 @@ export async function readExternalSession(agent: ForeignKind, sessionId: string)
   const session = listExternalSessions().find((s) => s.agent === agent && s.sessionId === sessionId)
   const path = fileOf(agent, sessionId)
   if (!session || !path) return null
-  const updates = agent === 'claude' ? await claudeTranscript(path, session.live) : await codexTranscript(path, session.live)
+  const updates = agent === 'claude' ? await claudeTranscript(path, session.live, session.cwd) : await codexTranscript(path, session.live, session.cwd)
   return { session, updates }
 }

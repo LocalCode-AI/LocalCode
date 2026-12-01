@@ -9,7 +9,7 @@ import { tmpdir } from 'os'
 import { PassThrough } from 'stream'
 
 process.env.LOCALCODE_HOME = mkdtempSync(join(tmpdir(), 'lc-ext-'))
-const { listExternalSessions, readExternalSession } = await import('../../src/acp/externalSessions')
+const { inFolder, listExternalSessions, readExternalSession } = await import('../../src/acp/externalSessions')
 const { startAcpServer } = await import('../../src/acp/server')
 const { RpcPeer } = await import('../../src/acp/rpc')
 const { Presence } = await import('../../src/hub/presence')
@@ -119,7 +119,8 @@ describe('terminal sessions', () => {
     expect(u.map((x) => x.sessionUpdate)).toEqual([
       'user_message_chunk', 'agent_thought_chunk', 'agent_message_chunk', 'tool_call', 'tool_call_update', 'tool_call', 'agent_message_chunk',
     ])
-    expect(u[3]).toMatchObject({ title: `Edit ${cwd}/a.ts`, kind: 'edit', content: [{ type: 'diff', oldText: 'slow()', newText: 'fast()' }] })
+    // A path in the session's folder shows as the project sees it.
+    expect(u[3]).toMatchObject({ title: 'Edit a.ts', kind: 'edit', content: [{ type: 'diff', oldText: 'slow()', newText: 'fast()' }] })
     expect(u[4]).toMatchObject({ toolCallId: 'toolu_1', status: 'completed' })
     // A call that never got its result ended with the session.
     expect(u[5]).toMatchObject({ title: 'Bash npm test', status: 'failed' })
@@ -139,6 +140,13 @@ describe('terminal sessions', () => {
     expect(u.map((x) => x.sessionUpdate)).toEqual(['user_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'agent_message_chunk'])
     expect(u[2]).toMatchObject({ title: 'shell rg login', kind: 'execute' })
     expect((u[3] as any).content[0].content.text).toBe('src/login.ts')
+  })
+
+  it('shows paths relative to the session folder, with any slashes and any case on Windows', () => {
+    expect(inFolder('C:\\work\\shop\\src\\a.ts', 'C:/Work/Shop')).toBe('src/a.ts')
+    expect(inFolder('/home/me/app/src/b.ts', '/home/me/app')).toBe('src/b.ts')
+    expect(inFolder('/etc/hosts', '/home/me/app')).toBe('/etc/hosts')
+    expect(inFolder('/home/me/application/x', '/home/me/app')).toBe('/home/me/application/x')
   })
 
   it('never reads a file outside the agents\' folders', async () => {
