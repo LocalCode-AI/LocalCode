@@ -1,5 +1,60 @@
 # Changelog
 
+## [0.13.0](https://github.com/LocalCode-AI/LocalCode/compare/localcode-agent-v0.12.1...localcode-agent-v0.13.0) (2026-12-01)
+
+
+### ✨ Features
+
+* /doctor, /models and the "not reachable" message also cover the OpenAI compatible server, and /doctor shows whether an API key is set ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* /hooks lists your hooks and the project's, and says when a project's hooks do not run because the folder is not trusted ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* /mcp lists the MCP servers with their state and tools, and /mcp on, off and restart switch them; /tools lists their tools ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* /permissions lists, adds and removes permission rules ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* /remember &lt;note&gt;, or a prompt starting with #, adds the note to the project rules in LOCALCODE.md, in the TUI and the desktop app ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* /rewind (or esc esc) goes back to one of your messages: chat and files, chat only, or files only, and puts the message back in the prompt ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* /worktree and localcode --worktree let the agent work on a new branch localcode/&lt;name&gt; in a separate folder, outside your repository ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* /worktree review, merge, keep and discard: see the branch's diff, merge it after a yes (nothing is merged on a conflict), keep the branch or delete it ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* A chat opened from a session still open in a terminal shows each new step from there as it happens, until you write in it ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* A chat that another agent starts is named after its first message instead of "New chat" ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* A permission card can always allow just that command or tool ("a" in the terminal) instead of trusting the whole folder ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* a preToolUse or userPromptSubmit hook that exits with code 2 blocks the step or the prompt, and its reason reaches the model or the chat ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* A project's MCP server starts only in a trusted folder and after you allowed it once; a changed command asks again ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* ACP clients can answer a permission with the parts of a change to leave out (_meta.localcode.rejectHunks); other clients still allow or deny a change whole ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* ACP method _localcode/rewind with a dry run, and replayed messages carry their number ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* At most 25 MCP tools are offered to the model ("mcp.maxTools"), so small models keep their footing ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* Clients over ACP get the to-do list as a plan update, live and when a chat is loaded ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* each hook that ran, failed, timed out or blocked something shows a short line in the chat, such as "Hook: prettier ran" ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* Every MCP tool call asks first and shows the server, the tool and its arguments; "Always allow this tool" adds a permission rule ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* File checkpoints are kept per chat, so a chat can still rewind its files after a restart ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* hooks run your own commands at agent events (sessionStart, userPromptSubmit, preToolUse, postToolUse, stop), set under "hooks" in ~/.localcode/config.json or in a trusted project's .localcode/settings.json ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* In script mode anything that would ask for permission is denied unless granted with --allow (edit, shell, git, web, a tool or a command such as "npm test") ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* localcode --json runs a task without the TUI and prints one JSON result; --json-stream prints one JSON line per event ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* LocalCode works with any OpenAI compatible server (llama.cpp, vLLM, Jan, LocalAI): pick "OpenAI compatible" as the server, with an optional API key from LOCALCODE_API_KEY ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* MCP servers restart after a crash (up to 3 times) and show why they stopped, without the values of their keys ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* Permission rules allow, ask or deny tools and commands, like shell(npm test), edit(src/**) or git, in config.json or a trusted project's .localcode/settings.json ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* Rewind names files you changed since the agent did before it goes back over them ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* Sessions of Gemini CLI and opencode on this computer are found and open as chats, like those of Claude Code and Codex ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* Take only some parts of a change on the permission card: arrows move between the parts, space leaves one out, and the agent is told which parts you rejected ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* The agent keeps a to-do list for tasks with three or more steps and ticks it off as it works, shown on the thread in the terminal and saved with the chat ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* The conversation is compacted on its own before the next prompt once the context is 85% full, and the chat says so (setting "compact automatically") ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* the desktop app and other clients can start, review, merge, keep and discard a chat's branch (_localcode/worktree/*), and the chat list names each chat's branch and project ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* The terminal bell rings when a task is done or a permission question waits for you (setting "bell", on by default) ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* Use the tools of MCP servers, set under "mcpServers" in config.json or in a project's .mcp.json (same format as Claude Code), over stdio and HTTP ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+
+
+### 🐛 Bug Fixes
+
+* Errors no longer show up as "Error: Error: ..." ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* localcode --help lists the servers LocalCode supports (LM Studio, Ollama, OpenAI compatible) instead of providers it never had ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* localcode --provider also switches to that server's usual address, and an unknown provider is refused with the list of known ones ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* The "dangerous commands" setting, which never had an effect, is gone; a rule that names a dangerous command exactly lets it run ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* The help for a permission question says that trusting a folder is remembered ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+
+
+### 📖 Documentation
+
+* The README covers automatic compacting, the to-do list, /remember, OpenAI compatible servers, script mode and the bell ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+* The README covers permission rules, hooks, MCP servers, rewind, branches per chat, and Gemini CLI and opencode sessions ([8766d06](https://github.com/LocalCode-AI/LocalCode/commit/8766d0643884e76535e0d45143f3192b08df40a8))
+
 ## [0.12.1](https://github.com/LocalCode-AI/LocalCode/compare/localcode-agent-v0.12.0...localcode-agent-v0.12.1) (2026-12-01)
 
 
