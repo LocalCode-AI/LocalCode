@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.12.0](https://github.com/LocalCode-AI/LocalCode/compare/localcode-agent-v0.11.0...localcode-agent-v0.12.0) (2026-12-01)
+
+
+### ✨ Features
+
+* **agents:** `_localcode/agents/kinds` tells the desktop app which agents are installed and what each one needs ([eb01830](https://github.com/LocalCode-AI/LocalCode/commit/eb01830e2a4095c8cebed7fadc6e67dba074cfd5))
+* **agents:** a chat with another agent is on the hub too, so your other agents can message it; their messages never offer "always allow" ([eb01830](https://github.com/LocalCode-AI/LocalCode/commit/eb01830e2a4095c8cebed7fadc6e67dba074cfd5))
+* **agents:** chats with other agents are kept and can be reopened; an agent that can load its own session picks the conversation up again ([eb01830](https://github.com/LocalCode-AI/LocalCode/commit/eb01830e2a4095c8cebed7fadc6e67dba074cfd5))
+* **agents:** Claude Code, Codex and the other agents LocalCode starts can talk to each other: each gets agents_list, agent_send and agent_read as its own tools through `localcode agents mcp`, under its name on the hub ([eb01830](https://github.com/LocalCode-AI/LocalCode/commit/eb01830e2a4095c8cebed7fadc6e67dba074cfd5))
+* **agents:** the desktop app can chat with Claude Code, Codex, Gemini CLI and opencode: `localcode acp` starts the agent through its ACP adapter and passes the chat on ([eb01830](https://github.com/LocalCode-AI/LocalCode/commit/eb01830e2a4095c8cebed7fadc6e67dba074cfd5))
+* **agents:** the desktop app finds every Claude Code and Codex session on this computer, from the terminal, the Claude desktop app or an editor, shows which ones are still open, and opens one as a chat that the next message resumes ([eb01830](https://github.com/LocalCode-AI/LocalCode/commit/eb01830e2a4095c8cebed7fadc6e67dba074cfd5))
+
+
+### 📖 Documentation
+
+* The README mentions chats with other agents in the desktop app ([eb01830](https://github.com/LocalCode-AI/LocalCode/commit/eb01830e2a4095c8cebed7fadc6e67dba074cfd5))
+
 ## [0.11.0](https://github.com/LocalCode-AI/LocalCode/compare/localcode-agent-v0.10.0...localcode-agent-v0.11.0) (2026-12-01)
 
 
