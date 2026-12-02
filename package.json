@@ -1,6 +1,6 @@
 {
   "name": "localcode-agent",
-  "version": "0.13.0",
+  "version": "0.14.0",
   "description": "A coding agent for your terminal and desktop that runs on models on your own machine",
   "license": "MIT",
   "type": "module",
