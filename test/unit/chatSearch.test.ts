@@ -1,7 +1,7 @@
 // Full text search over every chat (src/core/chatSearch.ts), `_localcode/chats/search`
 // (src/acp/search.ts) and the TUI's /search (src/hooks/searchCommand.ts).
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
@@ -292,9 +292,13 @@ describe('_localcode/chats/search', () => {
   it('a newer search stops the one before it', async () => {
     const client = setup()
     for (let i = 0; i < 400; i++) chat({ transcript: [{ kind: 'user', text: `apple ${i} ${'x '.repeat(2000)}` }] })
+    // A fast machine searches all 400 chats in one slice, before the second request is even read:
+    // a clock that runs fast makes the search hand back control after every chat, on any machine.
+    let t = 0
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => (t += 50))
     const first = client.request('_localcode/chats/search', { query: 'apple' })
     const second = client.request('_localcode/chats/search', { query: 'apple 7' })
-    const [a, b]: any[] = await Promise.all([first, second])
+    const [a, b]: any[] = await Promise.all([first, second]).finally(() => clock.mockRestore())
     expect(a).toEqual({ query: 'apple', cancelled: true })
     expect(b.hits.length).toBeGreaterThan(0)
     expect(await client.request('_localcode/chats/search/cancel', {})).toEqual({})

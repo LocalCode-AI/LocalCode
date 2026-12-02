@@ -1,7 +1,7 @@
 import { describe, it, expect, afterEach } from 'vitest'
 import { execFileSync } from 'child_process'
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'fs'
-import { join, resolve } from 'path'
+import { join } from 'path'
 import { tmpdir } from 'os'
 import { PassThrough } from 'stream'
 import { fakeRuntimes, type FakeScript } from './fakeRuntime'
@@ -45,7 +45,9 @@ function repo(): string {
   return dir
 }
 
-const same = (a: string, b: string) => resolve(a).toLowerCase() === resolve(b).toLowerCase()
+// Links resolved: on macOS the temp folder /var is /private/var, which git reports.
+const { canonical: canonicalPath } = await import('../../src/agent/worktree')
+const same = (a: string, b: string) => canonicalPath(a).toLowerCase() === canonicalPath(b).toLowerCase()
 const notices = (u: Update[]) => u.filter((x) => x.update.sessionUpdate === 'agent_thought_chunk' || x.update.sessionUpdate === 'notice')
   .map((x) => x.update.title ?? x.update.content?.text)
 

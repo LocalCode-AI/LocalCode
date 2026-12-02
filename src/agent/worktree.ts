@@ -15,9 +15,9 @@
 
 import { execFile } from 'child_process'
 import { randomBytes } from 'crypto'
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
-import { basename, isAbsolute, join, relative, resolve } from 'path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'path'
 import { localcodeHome } from '../shared/home'
 import { isBranchName } from './tools/git'
 
@@ -85,8 +85,27 @@ export function worktreesRoot(): string {
 const winCase = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p)
 
 /** `child` is `parent` or inside it. */
+/**
+ * The path as the file system has it: links resolved (macOS's /var is /private/var, which git
+ * reports), for the part that exists; a part that does not exist yet is kept as given.
+ */
+export function canonical(p: string): string {
+  let cur = resolve(p)
+  const rest: string[] = []
+  for (;;) {
+    try { return join(realpathSync.native(cur), ...rest) } catch { /* not there yet: one level up */ }
+    const up = dirname(cur)
+    if (up === cur) return resolve(p)
+    rest.unshift(basename(cur))
+    cur = up
+  }
+}
+
+/** `child` as a path inside `parent`, both as the file system has them ('' for the folder itself). */
+const below = (parent: string, child: string) => relative(canonical(parent), canonical(child))
+
 export function isInside(child: string, parent: string): boolean {
-  const rel = relative(winCase(resolve(parent)), winCase(resolve(child)))
+  const rel = relative(winCase(canonical(parent)), winCase(canonical(child)))
   return rel === '' || (!!rel && !rel.startsWith('..') && !isAbsolute(rel))
 }
 
@@ -104,7 +123,9 @@ function git(args: string[], cwd: string, env: Record<string, string> = {}): Pro
       env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...env },
     }, (err, stdout, stderr) => {
       const code = err ? (typeof (err as any).code === 'number' ? (err as any).code : -1) : 0
-      if ((err as any)?.code === 'ENOENT') gitMissing = true
+      // ENOENT also means the folder to run in is gone (a deleted chat folder): only a folder that is
+      // there proves git itself missing, which then holds for the rest of the run.
+      if ((err as any)?.code === 'ENOENT' && existsSync(cwd)) gitMissing = true
       done({ code, stdout: String(stdout), stderr: String(stderr) })
     })
   })
@@ -164,7 +185,7 @@ function readMeta(id: string): WorktreeInfo | null {
     // A file someone edited must not point us at another folder or branch.
     if (!m.branch.startsWith(BRANCH_PREFIX) || !isBranchName(m.branch) || !/^[a-z0-9-]+$/.test(m.branch.slice(BRANCH_PREFIX.length))) return null
     if (!isBranchName(m.base) || !isAbsolute(m.repo) || !isAbsolute(m.path)) return null
-    if (!isInside(m.path, join(root, id)) || resolve(m.path) === resolve(join(root, id))) return null
+    if (!isInside(m.path, join(root, id)) || canonical(m.path) === canonical(join(root, id))) return null
     return { id, repo: m.repo, path: m.path, branch: m.branch, base: m.base, baseCommit: m.baseCommit, createdAt: m.createdAt }
   } catch {
     return null
@@ -175,7 +196,7 @@ function readMeta(id: string): WorktreeInfo | null {
 export function findWorktree(dir: string): WorktreeInfo | null {
   const root = worktreesRoot()
   if (!dir || !isInside(dir, root)) return null
-  const id = relative(root, resolve(dir)).split(/[\\/]/)[0]
+  const id = below(root, dir).split(/[\\/]/)[0]
   const info = id ? readMeta(id) : null
   return info && isInside(dir, info.path) ? info : null
 }
@@ -185,19 +206,19 @@ export function listWorktrees(repo?: string): WorktreeInfo[] {
   let ids: string[]
   try { ids = readdirSync(worktreesRoot()) } catch { return [] }
   const all = ids.map(readMeta).filter((w): w is WorktreeInfo => w !== null)
-  return (repo ? all.filter((w) => winCase(resolve(w.repo)) === winCase(resolve(repo))) : all)
+  return (repo ? all.filter((w) => winCase(canonical(w.repo)) === winCase(canonical(repo))) : all)
     .sort((a, b) => b.createdAt - a.createdAt)
 }
 
 /** The folder in the worktree that matches `dir` in the repository (a subfolder stays a subfolder). */
 export function worktreeDir(info: WorktreeInfo, dir: string): string {
-  const rel = isInside(dir, info.repo) ? relative(info.repo, resolve(dir)) : ''
+  const rel = isInside(dir, info.repo) ? below(info.repo, dir) : ''
   return rel ? join(info.path, rel) : info.path
 }
 
 /** The folder in the repository that matches `dir` in the worktree. */
 export function projectDir(info: WorktreeInfo, dir: string): string {
-  const rel = isInside(dir, info.path) ? relative(info.path, resolve(dir)) : ''
+  const rel = isInside(dir, info.path) ? below(info.path, dir) : ''
   return rel ? join(info.repo, rel) : info.repo
 }
 
@@ -205,7 +226,7 @@ export function projectDir(info: WorktreeInfo, dir: string): string {
 function removeOwnFolder(id: string): void {
   if (!ID_RE.test(id)) return
   const dir = join(worktreesRoot(), id)
-  if (!isInside(dir, worktreesRoot()) || resolve(dir) === resolve(worktreesRoot())) return
+  if (!isInside(dir, worktreesRoot()) || canonical(dir) === canonical(worktreesRoot())) return
   rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
 }
 
@@ -537,7 +558,7 @@ export async function forkWorktree(info: WorktreeInfo, dir: string, name = ''): 
     await discardWorktree(made).catch(() => undefined)
     throw e
   }
-  const rel = isInside(dir, info.path) ? relative(info.path, resolve(dir)) : ''
+  const rel = isInside(dir, info.path) ? below(info.path, dir) : ''
   return { info: made, cwd: rel ? join(path, rel) : path }
 }
 

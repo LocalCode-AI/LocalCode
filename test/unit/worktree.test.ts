@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, vi } from 'vitest'
 import { execFileSync } from 'child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync, unlinkSync } from 'fs'
-import { join, resolve } from 'path'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync, unlinkSync } from 'fs'
+import { join } from 'path'
 import { tmpdir } from 'os'
 
 process.env.LOCALCODE_HOME = mkdtempSync(join(tmpdir(), 'lc-wt-home-'))
@@ -28,7 +28,9 @@ function repo(): string {
   return dir
 }
 
-const same = (a: string, b: string) => resolve(a).toLowerCase() === resolve(b).toLowerCase()
+// Links resolved: on macOS the temp folder /var is /private/var, which git reports.
+const { canonical: canonicalPath } = await import('../../src/agent/worktree')
+const same = (a: string, b: string) => canonicalPath(a).toLowerCase() === canonicalPath(b).toLowerCase()
 
 describe('worktree names', () => {
   it('makes short, safe branch names', () => {
@@ -214,5 +216,24 @@ describe('worktree lifecycle', () => {
     // A folder outside the root is never one of ours.
     expect(wt.findWorktree(r7)).toBeNull()
     await wt.discardWorktree(info)
+  })
+})
+
+// macOS keeps its temp folder at /var, a link to /private/var, and git names the real path: a chat
+// whose folder is reached through a link must still map onto its worktree, subfolder and all.
+describe('a repository reached through a linked folder', () => {
+  it('starts its worktree in the matching subfolder and finds it again', async () => {
+    const r = repo()
+    const link = join(mkdtempSync(join(tmpdir(), 'lc-wt-link-')), 'project')
+    symlinkSync(r, link, process.platform === 'win32' ? 'junction' : 'dir')
+    const a = await wt.availability(join(link, 'src'))
+    expect(a.ok).toBe(true)
+    const { info, cwd } = await wt.createWorktree(join(link, 'src'), 'Linked folder')
+    expect(same(cwd, join(info.path, 'src'))).toBe(true)
+    expect(readFileSync(join(cwd, 'b.txt'), 'utf-8')).toBe('bee\n')
+    expect(wt.isInside(join(link, 'src'), info.repo)).toBe(true)
+    expect(same(wt.projectDir(info, cwd), join(r, 'src'))).toBe(true)
+    expect(wt.findWorktree(cwd)?.id).toBe(info.id)
+    expect(wt.listWorktrees(link).map((w) => w.id)).toContain(info.id)
   })
 })

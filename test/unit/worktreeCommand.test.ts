@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { execFileSync } from 'child_process'
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'fs'
-import { join, resolve } from 'path'
+import { join } from 'path'
 import { tmpdir } from 'os'
 
 process.env.LOCALCODE_HOME = mkdtempSync(join(tmpdir(), 'lc-wt-cmd-'))
@@ -21,7 +21,9 @@ function repo(): string {
   return dir
 }
 
-const same = (a: string, b: string) => resolve(a).toLowerCase() === resolve(b).toLowerCase()
+// Links resolved: on macOS the temp folder /var is /private/var, which git reports.
+const { canonical: canonicalPath } = await import('../../src/agent/worktree')
+const same = (a: string, b: string) => canonicalPath(a).toLowerCase() === canonicalPath(b).toLowerCase()
 
 /** A TUI session as the command sees it; `answers` are the yes or no cards in order. */
 function session(cwd: string, answers: boolean[] = [], running = false) {

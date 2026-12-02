@@ -1,7 +1,7 @@
 import { describe, it, expect, afterEach, vi } from 'vitest'
 import { execFileSync } from 'child_process'
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'fs'
-import { join, resolve } from 'path'
+import { join } from 'path'
 import { tmpdir } from 'os'
 import { PassThrough } from 'stream'
 import { fakeRuntimes, type FakeScript } from './fakeRuntime'
@@ -241,7 +241,9 @@ function repo(): string {
   git(dir, 'commit', '-q', '-m', 'first')
   return dir
 }
-const same = (a: string, b: string) => resolve(a).toLowerCase() === resolve(b).toLowerCase()
+// Links resolved: on macOS the temp folder /var is /private/var, which git reports.
+const { canonical: canonicalPath } = await import('../../src/agent/worktree')
+const same = (a: string, b: string) => canonicalPath(a).toLowerCase() === canonicalPath(b).toLowerCase()
 
 describe('fork of a chat with a worktree', () => {
   it('works in the project folder by default, or on a new branch of its own', async () => {
