@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.14.1](https://github.com/LocalCode-AI/LocalCode/compare/localcode-agent-v0.14.0...localcode-agent-v0.14.1) (2026-12-02)
+
+
+### 🐛 Bug Fixes
+
+* A chat folder that no longer exists no longer makes every later git step say "Git is not installed" ([d700db2](https://github.com/LocalCode-AI/LocalCode/commit/d700db28cd55734ef7136e7159e0268ab49b65dd))
+* A chat in a folder reached through a link (such as the temp folder on macOS) starts its branch in the matching subfolder and finds it again ([d700db2](https://github.com/LocalCode-AI/LocalCode/commit/d700db28cd55734ef7136e7159e0268ab49b65dd))
+
+
+### 🔧 Under the hood
+
+* The test that a newer chat search stops the one before it no longer depends on how fast the machine is ([d700db2](https://github.com/LocalCode-AI/LocalCode/commit/d700db28cd55734ef7136e7159e0268ab49b65dd))
+
 ## [0.14.0](https://github.com/LocalCode-AI/LocalCode/compare/localcode-agent-v0.13.0...localcode-agent-v0.14.0) (2026-12-02)
 
 
