@@ -56,7 +56,7 @@ function unquote(v: string): string {
 }
 
 /** Minimal frontmatter: `key: value` (plain, quoted, or folded over indented lines), `>` and `|` blocks. Other keys are ignored. */
-function parseFrontmatter(lines: string[]): Record<string, string> {
+export function parseFrontmatter(lines: string[]): Record<string, string> {
   const out: Record<string, string> = {}
   for (let i = 0; i < lines.length; i++) {
     const m = /^([A-Za-z0-9_-]+)\s*:(.*)$/.exec(lines[i])
@@ -250,7 +250,7 @@ export const BUILTIN_COMMANDS: ReadonlySet<string> = new Set([
 ])
 
 /** Names that plugin commands take; read when asked, since plugins load and reload at run time. */
-function pluginCommandNames(): Set<string> {
+export function pluginCommandNames(): Set<string> {
   return new Set(globalCommandRegistry.listCommands()
     .map(c => /^\/?([^\s/]+)/.exec(c.cmd.trim())?.[1])
     .filter((n): n is string => !!n))

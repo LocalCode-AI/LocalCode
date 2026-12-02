@@ -29,6 +29,10 @@ export interface StoredChat {
   turns?: TurnMark[]
   /** History messages dropped from the front, so the marks' positions stay right. */
   historyBase?: number
+  /** The chat's own thinking setting; none: the default from the config. */
+  thinking?: import('../llm/thinking').ThinkingSetting
+  /** The chat's goal (/goal); one saved active comes back paused. */
+  goal?: import('./goal').StoredGoal
 }
 
 export interface ChatSummary { id: string; title: string; cwd: string; mode: ChatMode; kind: ChatKind; updatedAt: number }

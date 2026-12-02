@@ -9,6 +9,9 @@ import { theme, modeColors, Mode, ICON, THREAD_BORDER } from '../shared/theme'
 import { useHitbox } from '../shared/mouse'
 import { mix, useGlow, useTween } from '../shared/anim'
 import { TodoRows, currentTodo, isTodoList, todoSummary, todosOf } from './TodoList'
+import { SubagentBody, isTaskStep, stepCount, subagentRows } from './Subagent'
+import { FindText } from './FindText'
+import { FindContext, type FindMark } from '../shared/transcriptFind'
 
 // ── The transcript thread ────────────────────────────────────────────────────
 //
@@ -34,6 +37,9 @@ export const isDiffResult = (m: AgentMessage) =>
   !!m.toolResult?.meta?.diffPath
 
 export const isUserMessage = (m: AgentMessage) => m.type === 'text' && m.content.startsWith('> ')
+
+/** How a steer message starts (useSlashCommands' STEER_MARK). */
+const STEER_PREFIX = '> [steer] '
 
 /** A tool result that directly follows its own call. */
 const isPairedResult = (m: AgentMessage, prev?: AgentMessage) =>
@@ -117,8 +123,9 @@ export function estimateHeight(item: TranscriptItem, width: number): number {
     case 'command': return gap + 1 + msg.content.split('\n').length
     case 'text': return gap + countLines(msg.content, w)
     case 'tool_call': {
-      const failed = item.next && isPairedResult(item.next, msg) && !item.next.toolResult?.success
-      return gap + 1 + (failed ? 1 : 0)
+      const result = item.next && isPairedResult(item.next, msg) ? item.next.toolResult : undefined
+      const failed = result && !result.success
+      return gap + 1 + (failed ? 1 : 0) + (isTaskStep(msg) ? subagentRows(msg.subSteps, result) : 0)
     }
     case 'tool_result': return gap + 1 + (msg.toolResult?.success ? 0 : 1)
     default: return gap + 1
@@ -209,7 +216,7 @@ const Branch: React.FC<{
         <Text color={mix(theme.text, theme.textBright, Math.max(glow, hover))}>{verb.padEnd(VERB_W)}</Text>
       </Box>
       <Box flexGrow={1} minWidth={0}>
-        <Text color={mix(theme.textDim, theme.text, hover)} wrap="truncate-end">{target}</Text>
+        <Text color={mix(theme.textDim, theme.text, hover)} wrap="truncate-end"><FindText text={target} /></Text>
       </Box>
       {showAction ? (
         <Box flexShrink={0} marginLeft={2}>
@@ -264,7 +271,9 @@ export const HistoryItem: React.FC<{
   width: number
   /** The first row of an entry was clicked. */
   onAction?: (action: RowAction, item: TranscriptItem) => void
-}> = ({ item, mode, debugMode, width, onAction }) => {
+  /** ctrl+f is open: its query, and whether this is the entry jumped to (its head lights up). */
+  find?: FindMark
+}> = ({ item, mode, debugMode, width, onAction, find }) => {
   const gap = gapBefore(item.msg, item.prevShown)
   const action = onAction ? rowAction(item) : undefined
   const [headRef, hovered] = useHitbox({
@@ -273,11 +282,13 @@ export const HistoryItem: React.FC<{
   })
   const hover = useTween(hovered ? 1 : 0, 140)
   const glow = useGlow(Date.now() - item.msg.timestamp < FRESH_MS, 1100)
-  const lit: Lit = { hover, glow, action, headRef }
+  const lit: Lit = { hover, glow: find?.current ? 1 : glow, action, headRef }
   return (
     <Box width={width} flexDirection="column" flexShrink={0}>
       {gap > 0 && <Text color={theme.thread}>│</Text>}
-      <Entry item={item} mode={mode} debugMode={debugMode} width={width} lit={lit} />
+      <FindContext.Provider value={find ?? null}>
+        <Entry item={item} mode={mode} debugMode={debugMode} width={width} lit={lit} />
+      </FindContext.Provider>
     </Box>
   )
 }
@@ -292,11 +303,13 @@ const Entry: React.FC<{ item: TranscriptItem; mode: Mode; debugMode: boolean; wi
   const { msg, next } = item
 
   if (isUserMessage(msg)) {
+    // A steer: yours, sent into the running turn (tab), and the model had it from here on.
+    const steer = msg.content.startsWith(STEER_PREFIX)
     return (
       <Box flexDirection="column">
-        <Knot glyph={ICON.you} color={modeColors[mode].accent} label="you" right={fmtTime(msg.timestamp)} lit={lit} />
+        <Knot glyph={ICON.you} color={modeColors[mode].accent} label={steer ? 'you, steering' : 'you'} right={fmtTime(msg.timestamp)} lit={lit} />
         <Thread>
-          <Text color={theme.textBright}>{msg.content.slice(2)}</Text>
+          <Text color={theme.textBright}><FindText text={msg.content.slice(steer ? STEER_PREFIX.length : 2)} /></Text>
         </Thread>
       </Box>
     )
@@ -348,19 +361,28 @@ const Entry: React.FC<{ item: TranscriptItem; mode: Mode; debugMode: boolean; wi
       const [verb, target] = describeTool(msg.toolCall!.tool, msg.toolCall!.arguments)
       const result = next && isPairedResult(next, msg) ? next.toolResult : undefined
       const failed = result && !result.success
+      // A subagent: its own steps hang below while it runs, its report once it is done (Subagent.tsx).
+      const task = isTaskStep(msg)
       return (
         <Box flexDirection="column">
           <Branch
             verb={verb}
             target={target}
-            summary={!result ? undefined : failed ? `${ICON.fail} failed` : summarizeOutput(result.output || '')}
+            summary={task
+              ? (failed ? `${ICON.fail} failed` : result ? `${ICON.ok} ${stepCount(msg.subSteps)}` : stepCount(msg.subSteps))
+              : !result ? undefined : failed ? `${ICON.fail} failed` : summarizeOutput(result.output || '')}
             summaryColor={failed ? theme.error : theme.textFaint}
             lit={lit}
           />
+          {task && (
+            <Thread>
+              <SubagentBody steps={msg.subSteps} result={result} />
+            </Thread>
+          )}
           {failed && (
             <Thread>
               <Text color={theme.errorBright} wrap="truncate-end">
-                {'   '}{firstLine(result!.error || 'Failed')}
+                {'   '}<FindText text={firstLine(result!.error || 'Failed')} />
               </Text>
             </Thread>
           )}
@@ -391,7 +413,7 @@ const Entry: React.FC<{ item: TranscriptItem; mode: Mode; debugMode: boolean; wi
           {!ok && (
             <Thread>
               <Text color={theme.errorBright} wrap="truncate-end">
-                {'   '}{firstLine(msg.toolResult?.error || 'Failed').replace(/^\w+:\s*/, '')}
+                {'   '}<FindText text={firstLine(msg.toolResult?.error || 'Failed').replace(/^\w+:\s*/, '')} />
               </Text>
             </Thread>
           )}
@@ -403,7 +425,7 @@ const Entry: React.FC<{ item: TranscriptItem; mode: Mode; debugMode: boolean; wi
       return (
         <Thread>
           <Text color={theme.textFaint} italic wrap="truncate-end">
-            {ICON.thought} {msg.content.replace(/\s+/g, ' ').trim()}
+            {ICON.thought} <FindText text={msg.content.replace(/\s+/g, ' ').trim()} />
           </Text>
         </Thread>
       )
@@ -425,7 +447,7 @@ const Entry: React.FC<{ item: TranscriptItem; mode: Mode; debugMode: boolean; wi
           <Thread>
             {thinking.trim() ? (
               <Text color={theme.textFaint} italic wrap="truncate-end">
-                {ICON.thought} {thinking.replace(/\s+/g, ' ').trim()}
+                {ICON.thought} <FindText text={thinking.replace(/\s+/g, ' ').trim()} />
               </Text>
             ) : null}
             {answer ? <MarkdownText content={answer} /> : null}
@@ -444,7 +466,7 @@ const Entry: React.FC<{ item: TranscriptItem; mode: Mode; debugMode: boolean; wi
         <Box flexDirection="column">
           <Knot glyph={ICON.fail} color={theme.error} label="error" lit={lit} />
           <Thread>
-            <Text color={theme.errorBright}>{msg.content}</Text>
+            <Text color={theme.errorBright}><FindText text={msg.content} /></Text>
             {isConnErr && (
               <Text color={theme.textDim}>Check the connection with /doctor, or pick another server with /connect.</Text>
             )}
@@ -466,7 +488,7 @@ const Entry: React.FC<{ item: TranscriptItem; mode: Mode; debugMode: boolean; wi
           <Branch {...commandLabel(msg.commandTitle || 'output')} lit={lit} />
           <Thread>
             {lines.map((line, i) => (
-              <Text key={i} color={theme.textMuted} wrap="truncate-end">{'   '}{line || ' '}</Text>
+              <Text key={i} color={theme.textMuted} wrap="truncate-end">{'   '}<FindText text={line || ' '} /></Text>
             ))}
           </Thread>
         </Box>
@@ -476,7 +498,7 @@ const Entry: React.FC<{ item: TranscriptItem; mode: Mode; debugMode: boolean; wi
     case 'debug':
       return (
         <Thread>
-          <Text color={theme.textFaint} wrap="truncate-end">{msg.content}</Text>
+          <Text color={theme.textFaint} wrap="truncate-end"><FindText text={msg.content} /></Text>
         </Thread>
       )
 

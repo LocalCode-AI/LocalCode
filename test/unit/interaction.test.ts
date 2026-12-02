@@ -98,7 +98,7 @@ describe('settings', () => {
     expect(stepNumber(temp, 0, -1)).toBe(0)
   })
 
-  it('keeps Discord off and everything else on for an old config', () => {
+  it('keeps Discord and vim keys off and everything else on for an old config', () => {
     expect(prefs(DEFAULT_CONFIG)).toEqual({
       animations: true,
       mouse: true,
@@ -108,6 +108,7 @@ describe('settings', () => {
       hub: true,
       bell: true,
       autoCompact: true,
+      vimMode: false,
     })
   })
 })

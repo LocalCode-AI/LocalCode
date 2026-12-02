@@ -259,8 +259,10 @@ describe('foreign agents', () => {
     expect((await c.prompt(r.output, 'needs-permission', { from: 'tester', waitMs: 5000 })).answer).toBe('permission: yes')
     expect(session!.busy).toBe(false)
 
-    // A card still open when the client loads the session again replays closed, never waiting.
-    client.onRequest('session/request_permission', () => new Promise(() => {}))
+    // A card still open when the client loads the session again stays open, and the question is
+    // asked again, so a reloaded page can still answer it (src/acp/reattach.ts).
+    const again: any[] = []
+    client.onRequest('session/request_permission', (q: any) => { again.push(q); return new Promise(() => {}) })
     const open = c.prompt(r.output, 'needs-permission', { from: 'tester', waitMs: 5000 })
     open.catch(() => {})
     await vi.waitFor(() => expect(updates.filter((u) => u.sessionUpdate === 'tool_call')).toHaveLength(3))
@@ -268,7 +270,8 @@ describe('foreign agents', () => {
     updates.length = 0
     await client.request('session/load', { sessionId: s.sessionId, cwd })
     const replayed = updates.filter((u) => u.toolCallId === openId)
-    expect(replayed.map((u) => u.status)).toEqual(['pending', 'failed'])
+    expect(replayed.map((u) => u.status)).toEqual(['pending'])
+    await vi.waitFor(() => expect(again.map((q) => q.toolCall.toolCallId)).toEqual([openId, openId]))
   })
 
   it('localcode agents start relays deliveries and asks in the terminal', async () => {

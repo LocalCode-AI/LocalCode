@@ -26,9 +26,18 @@ export class RpcPeer {
   private requestHandlers = new Map<string, (params: any) => unknown | Promise<unknown>>()
   private notificationHandlers = new Map<string, (params: any) => void>()
   private closeHandlers: Array<() => void> = []
+  /** Bumped by each `newClientOn` request: the line now talks to a new client (a reloaded page). */
+  private gen = 0
+  private readonly newClientOn: string | undefined
 
-  constructor(input: NodeJS.ReadableStream, private output: NodeJS.WritableStream, opts: { maxLine?: number } = {}) {
+  /**
+   * `newClientOn`: the method a client starts with (ACP's initialize). Its arrival means whoever
+   * sent the earlier requests is gone, so their answers are dropped instead of reaching the new
+   * client under ids it may reuse.
+   */
+  constructor(input: NodeJS.ReadableStream, private output: NodeJS.WritableStream, opts: { maxLine?: number; newClientOn?: string } = {}) {
     this.maxLine = opts.maxLine ?? MAX_LINE
+    this.newClientOn = opts.newClientOn
     input.setEncoding('utf8')
     input.on('data', (chunk: string) => this.onData(chunk))
     // Flush a final line that lacks a trailing newline before closing.
@@ -61,6 +70,11 @@ export class RpcPeer {
 
   onClose(handler: () => void): void {
     this.closeHandlers.push(handler)
+  }
+
+  /** How many times a new client started on this line (see `newClientOn`). */
+  get generation(): number {
+    return this.gen
   }
 
   private send(msg: unknown): void {
@@ -140,6 +154,8 @@ export class RpcPeer {
   }
 
   private async handleRequest(id: unknown, method: string, params: unknown): Promise<void> {
+    if (method === this.newClientOn) this.gen++
+    const gen = this.gen
     const handler = this.requestHandlers.get(method)
     if (!handler) {
       this.send({ jsonrpc: '2.0', id, error: { code: RPC.METHOD_NOT_FOUND, message: `Method not found: ${method}` } })
@@ -147,8 +163,11 @@ export class RpcPeer {
     }
     try {
       const result = await handler(params)
+      // Asked by a client that has since gone (the page reloaded): its id may be in use again.
+      if (gen !== this.gen) return
       this.send({ jsonrpc: '2.0', id, result: result === undefined ? null : result })
     } catch (e: any) {
+      if (gen !== this.gen) return
       const error: RpcError = typeof e?.code === 'number' && typeof e?.message === 'string'
         ? { code: e.code, message: e.message, ...(e.data !== undefined ? { data: e.data } : {}) }
         : { code: RPC.INTERNAL, message: e instanceof Error ? e.message : String(e?.message ?? e) }

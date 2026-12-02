@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useRef, MutableRefObject } from 'react'
+import { useCallback, useEffect, useRef, useState, MutableRefObject } from 'react'
 import { EventEmitter } from 'events'
 import { AgentMessage, Attachment, ToolCall, ToolResult } from '../shared/types'
-import { AgentRuntime, DiffPreview, PLAN_ALLOWED_TOOLS } from '../agent/AgentRuntime'
+import { AgentRuntime, DiffPreview, PLAN_ALLOWED_TOOLS, type SubagentEvent } from '../agent/AgentRuntime'
 import { ConfigManager } from '../config/ConfigManager'
 import { runShell, runProgram } from '../agent/tools/shell'
 import { checkpoints, displayPath } from '../agent/checkpoints'
@@ -22,12 +22,14 @@ import {
 import { globalRegistry, globalCommandRegistry } from '../plugins/registry.js'
 import { loadPlugins, reloadPlugin } from '../plugins/loader.js'
 import { expandSkillCommand, reservedCommands, skillsCommand, untrustedSkillHint } from '../skills/skills'
+import { commandsHelpLines, expandPromptCommand, untrustedCommandHint } from '../skills/customCommands'
+import { contextLines, contextReport } from '../core/contextUsage'
+import { collectUsage, parseUsageRange, usageLines } from '../core/usage'
 import { COMPACT_SUMMARY_PROMPT, REVIEW_PROMPT, fromAgent } from '../shared/prompts'
 import { INSTRUCTIONS_TEMPLATE, projectInstructionsPath, loadInstructions } from '../agent/projectInstructions'
 import { TOOL_SCHEMAS } from '../agent/toolSchemas'
 import { writeFileSync, existsSync } from 'fs'
 import { join, basename } from 'path'
-import { execFile } from 'child_process'
 import { loadAttachment, listCwdFiles } from '../shared/attachments'
 import { parseThinking, answerText, stripControl } from '../shared/utils'
 import { IMPLEMENT_INTENT } from '../shared/intent'
@@ -37,16 +39,33 @@ import { installInfo, latestVersion, semverGt, updateSteps } from '../shared/upd
 import { KNOWN_SERVERS, findServer, installServer, serverLabel, LSP_DIR } from '../lsp/installer'
 import { titleFrom } from '../core/ChatSession'
 import { upsertTodoList } from '../components/TodoList'
+import { withSubStep } from '../components/Subagent'
 import { newChatId } from '../core/chatStore'
 import { Presence, type PresenceTarget } from '../hub/presence'
 import type { PermissionAsk } from '../hub/types'
 import { COMPACTED_NOTICE, compactionDue, conversationDigest, summarize, summaryMessage } from '../core/compact'
 import { remember, rememberReply } from '../agent/remember'
+import { GLOBAL_FILE_LABEL, globalNote, rememberGlobal, rememberGlobalReply } from '../agent/globalMemory'
+import { searchCommand } from './searchCommand'
 import { prefs } from '../shared/settings'
 import { permissionsCommand } from '../security/permissionsCommand'
 import { hooksReport } from '../hooks-runtime'
 import { mcp, mcpCommand } from '../mcp/manager'
 import { worktreeCommand } from './worktreeCommand'
+import { diffCommand } from './diffCommand'
+import { mcpAddCommand } from './mcpAddCommand'
+import { jobsCommand } from './jobsCommand'
+import { thinkCommand } from './thinkCommand'
+import { terminalVoice } from './voiceCommand'
+import { themeCommand } from '../shared/themes'
+import { chatThinking, resolveThinking, type ThinkingSetting, type ThinkingSupport } from '../llm/thinking'
+import { jobs } from '../agent/tools/background'
+import { btwQuestion } from '../core/btw'
+import { tuiForkCommand } from './forkCommand'
+import { GoalRunner, type GoalView } from '../core/goal'
+import { goalCommand, loadGoalFile, saveGoalFile } from './goalCommand'
+import { boardLines, threadsCommand, tuiThreadHost } from './threadsCommand'
+import { THREADS_FROM, threads as threadManager, type BoardView } from '../agent/threads'
 
 /** The MCP tools offered in this folder. */
 const mcpTools = (cwd: string) => mcp.tools(cwd).tools
@@ -79,7 +98,18 @@ interface Delivered {
 }
 
 /** The agent turn running now; `delivered` when another agent's prompt started it. */
-interface Turn { delivered: Delivered | null; error: string }
+interface Turn {
+  delivered: Delivered | null
+  error: string
+  /** Steer messages (tab while it runs) the model has not got yet, oldest first. */
+  steers: string[]
+}
+
+/** What the prompt shows above itself: your queued messages, steers on their way, and whether a stop paused the queue. */
+export interface TuiQueue { items: string[]; steers: string[]; paused: boolean }
+
+/** A steer message in the transcript: yours, sent into a running turn (never one /rewind goes back to). */
+export const STEER_MARK = '> [steer] '
 
 /** A typed follow-up, or a delivered prompt; both wait for the running turn. */
 export type QueuedTask = string | Delivered
@@ -139,6 +169,8 @@ interface SlashCommandsOptions {
   copyText: (text: string, what: string) => void
   /** Open the list of your messages to go back to (/rewind). */
   setRewindOpen?: (b: boolean) => void
+  /** /btw: a side question in a card (src/hooks/useBtw.ts); reset when a new chat starts. */
+  btw?: { ask(question: string): void; reset(): void }
   s: MutableRefObject<SlashCommandsState>
   agentRef: MutableRefObject<AgentRuntime | null>
   taskQueueRef: MutableRefObject<QueuedTask[]>
@@ -149,10 +181,18 @@ interface SlashCommandsOptions {
   toolMsgsRef: MutableRefObject<Message[]>
   streamInThinkingRef: MutableRefObject<boolean>
   agentStartTimeRef: MutableRefObject<number>
+  /** This chat's thinking setting (undefined: the default), and what the model takes (/think, ctrl+t). */
+  thinking?: {
+    get(): ThinkingSetting | undefined
+    support(): ThinkingSupport | null
+    set(v: ThinkingSetting | undefined): void
+  }
 }
 
 /** Shell passthrough output kept in the transcript; the rest is summarised. */
 const SHELL_OUTPUT_LINES = 200
+/** After a turn the goal waits this long before its check, so the turn's answer has reached the conversation and a queued message of yours has started. */
+const GOAL_SETTLE_MS = 150
 
 export function useSlashCommands(opts: SlashCommandsOptions) {
   const {
@@ -163,13 +203,15 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
     setMode, setConnectPopup, setModelPicker, setModelLoading,
     setModelList, setFilePicker, setFileList, setConfirm,
     setPluginCmds, setInfoScroll, setContextTokens, setLiveOutput,
-    setSettingsOpen, setHelpOpen, copyText, setRewindOpen,
+    setSettingsOpen, setHelpOpen, copyText, setRewindOpen, btw: btwCtl,
     s, agentRef, taskQueueRef, crashCompactRef,
     tokenBufRef, tokenCntRef, tokenFlushRef, toolMsgsRef,
-    streamInThinkingRef, agentStartTimeRef,
+    streamInThinkingRef, agentStartTimeRef, thinking: thinkingCtl,
   } = opts
 
   const cm = ConfigManager.getInstance()
+  /** Thinking is asked off for this chat's model, so no reply starts inside a thought. */
+  const thinkingOff = () => resolveThinking(chatThinking(thinkingCtl?.get(), cm.get().llm.thinking), thinkingCtl?.support() ?? null) === 'off'
 
   // Live output arrives in many small chunks; repaint at most ~10× a second.
   const liveRef = useRef<{ title: string; text: string; timer: ReturnType<typeof setTimeout> | null }>({
@@ -236,6 +278,80 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
     emitState()
   }
 
+  // ── Queue and steer ───────────────────────────────────────────────────────
+  // Enter while the agent works queues the message: it runs when the turn ends.
+  // Tab sends it into the running turn instead (steer): the model gets it before
+  // its next step. ctrl+c pauses what waits; enter on an empty prompt resumes it.
+  const [queue, setQueue] = useState<TuiQueue>({ items: [], steers: [], paused: false })
+  const pausedRef = useRef(false)
+  const typedQueue = () => taskQueueRef.current.filter((x): x is string => typeof x === 'string')
+  const syncQueue = () => {
+    const items = typedQueue()
+    if (!items.length) pausedRef.current = false
+    setQueue({ items, steers: [...(turnRef.current?.steers ?? [])], paused: pausedRef.current })
+  }
+
+  /** Steers the model never got (the turn ended first) run next, in front of the queue. */
+  const reclaimSteers = (turn: Turn) => {
+    const late = turn.steers.splice(0)
+    if (late.length) taskQueueRef.current.unshift(...late)
+  }
+
+  /** Sends `text` into the running turn. False when nothing runs (send it as a prompt then). */
+  const steer = (raw: string): boolean => {
+    const text = raw.trim()
+    const turn = turnRef.current
+    if (!text || !turn) return false
+    turn.steers.push(text)
+    // Before its runtime exists (files loading, compaction) runTask hands it over.
+    agentRef.current?.inject(text)
+    cm.addHistory(text)
+    setHistory(cm.getHistory())
+    syncQueue()
+    return true
+  }
+
+  /** Starts the next waiting message: the first one, or while paused only another agent's. */
+  const advanceQueue = () => {
+    const q = taskQueueRef.current
+    const i = pausedRef.current ? q.findIndex((x) => typeof x !== 'string') : q.length ? 0 : -1
+    if (i < 0) return
+    const [next] = q.splice(i, 1)
+    syncQueue()
+    setTimeout(() => (typeof next === 'string' ? handleSubmit(next) : startDelivered(next)), 50)
+  }
+
+  /** enter on an empty prompt: the paused queue runs again. False when it was not paused. */
+  const resumeQueue = (): boolean => {
+    if (!pausedRef.current || !typedQueue().length) return false
+    pausedRef.current = false
+    syncQueue()
+    if (turnRef.current === null) advanceQueue()
+    return true
+  }
+
+  /** up on an empty prompt (or a click): takes a queued message back to edit it, the last one by default. */
+  const takeBackQueued = (index?: number): string | null => {
+    const typed = typedQueue()
+    const want = index ?? typed.length - 1
+    const text = typed[want]
+    if (text === undefined) return null
+    const q = taskQueueRef.current
+    let seen = -1
+    q.splice(q.findIndex((x) => typeof x === 'string' && ++seen === want), 1)
+    syncQueue()
+    return text
+  }
+
+  /** Drops your queued messages; returns how many there were. */
+  const clearQueued = (): number => {
+    const n = typedQueue().length
+    taskQueueRef.current = taskQueueRef.current.filter((x) => typeof x !== 'string')
+    pausedRef.current = false
+    syncQueue()
+    return n
+  }
+
   /** Takes the delivered prompts out of the queue; typed ones stay. */
   const dropDelivered = (): Delivered[] => {
     const q = taskQueueRef.current
@@ -245,18 +361,84 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
 
   const startDelivered = (d: Delivered) => {
     // Never a slash command: another agent only gets to prompt the model.
-    runTaskRef.current!(d.text, expandSkillCommand(d.text, cwd, reservedCommands()), d).catch((err) => {
+    runTaskRef.current!(d.text, expandPromptCommand(d.text, cwd, reservedCommands()), d).catch((err) => {
       settle(d, err instanceof Error ? err : new Error(String(err)))
       if (turnRef.current?.delivered === d) endTurn(turnRef.current)
     })
   }
 
-  /** ctrl+c: the running turn and the queue are dropped; agents waiting on them hear so. */
+  // ── The goal (/goal) ──────────────────────────────────────────────────────
+  // One lasting aim for this chat (core/goal.ts): after each turn a short check
+  // asks the model whether it is reached, and the next turn starts on its own
+  // until it is, its budget is used up, or you step in (ctrl+c, /goal pause).
+  // Saved next to the folder's automatic session save.
+  const [goalView, setGoalView] = useState<GoalView | null>(null)
+  const goalRef = useRef<GoalRunner | null>(null)
+  if (!goalRef.current) {
+    goalRef.current = new GoalRunner({
+      busy: () => turnRef.current !== null || (!pausedRef.current && taskQueueRef.current.length > 0),
+      waiting: () => permissionRef.current,
+      history: () => s.current.convHistory,
+      mode: () => s.current.mode,
+      // The model gets the goal's prompt; the transcript shows the short line.
+      start: (prompt, display) => { void runTaskRef.current?.(display, { skill: 'goal', content: prompt }) },
+      changed: (v) => setGoalView(v),
+      save: () => saveGoalFile(cm.autosaveName(cwdRef.current), goalRef.current?.stored ?? null),
+    }, undefined, undefined, GOAL_SETTLE_MS)
+  }
+  const goal = goalRef.current
+  useEffect(() => () => goalRef.current?.dispose(), [])
+
+  // ── Threads (/threads) ───────────────────────────────────────────────────
+  // This session may coordinate threads (agent/threads.ts): parallel chats on
+  // branches of their own. They run in this process; their cards come up here.
+  const [threadsView, setThreadsView] = useState<BoardView | null>(null)
+  const planShown = useRef('')
+  useEffect(() => {
+    const host = tuiThreadHost({
+      coordinator: () => chatIdRef.current,
+      note: (text) => addMsg({ type: 'thinking', content: text }),
+      changed: (view) => {
+        setThreadsView(view)
+        // A plan the model just proposed: shown once, with how to start it.
+        const sig = view.plan ? JSON.stringify(view.plan) : ''
+        if (sig && sig !== planShown.current) {
+          addMsg({ type: 'command', commandTitle: 'threads', content: boardLines({ ...view, threads: [] }).map((l) => `  ${l}`).join('\n') })
+        }
+        planShown.current = sig
+      },
+      // Labelled as not yours: what the threads report may not lift an approval.
+      summarize: (text) => { void hubRef.current?.target.deliver(text, THREADS_FROM, 0).catch(() => undefined) },
+      ask: askForeign,
+    })
+    threadManager.attach(host)
+    setThreadsView(threadManager.view(chatIdRef.current))
+    return () => {
+      threadManager.shutdown()
+      host.dispose()
+    }
+  }, [])
+
+  /** Saves the goal with the session (the automatic save of this folder). */
+  const persistGoal = () => saveGoalFile(cm.autosaveName(cwdRef.current), goal.stored)
+
+  /**
+   * ctrl+c: the running turn is dropped, and so are other agents' waiting
+   * prompts (they hear so). Your queued messages stay, paused, with steers the
+   * model never got in front, until you resume them.
+   */
   const cancelDelivered = () => {
     const turn = turnRef.current
     if (turn?.delivered) settle(turn.delivered, new Error('Cancelled.'))
     for (const d of dropDelivered()) settle(d, new Error('Cancelled.'))
-    if (turn) endTurn(turn)
+    if (turn) {
+      reclaimSteers(turn)
+      endTurn(turn)
+    }
+    if (taskQueueRef.current.length) pausedRef.current = true
+    syncQueue()
+    // You stepped in: the goal waits for you.
+    goal.stopped()
   }
 
   // ── Foreign agents' permission requests ──────────────────────────────────
@@ -339,6 +521,7 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
       permissionRef.current = false
       emitState()
     }
+    goalRef.current?.refresh()
     if (!confirmOpen) {
       // A foreign card closed without an answer (the turn ended, ctrl+c): it comes back.
       yieldAsk()
@@ -382,6 +565,11 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
 
   /** ctrl+c while compacting: stop it, and the prompt it was for. Returns whether one was running. */
   const stopCompaction = (): boolean => {
+    // The goal's check between turns stops too, and the goal waits for you.
+    if (goal.view()?.phase === 'checking') {
+      goal.stopped()
+      return true
+    }
     const ctl = compactRef.current
     if (!ctl) return false
     compactRef.current = null
@@ -394,9 +582,10 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
   const runTask = async (input: string, skillCmd: ReturnType<typeof expandSkillCommand>, delivered?: Delivered) => {
     const { attachments, mode } = s.current
     // Marked running at once: a delivery that comes while attachments load waits its turn.
-    const turn: Turn = { delivered: delivered ?? null, error: '' }
+    const turn: Turn = { delivered: delivered ?? null, error: '', steers: [] }
     turnRef.current = turn
     permissionRef.current = false
+    goal.refresh()
     if (!titleRef.current) titleRef.current = titleFrom(input)
     emitState()
 
@@ -444,6 +633,8 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
 
     const agent = new AgentRuntime()
     agentRef.current = agent
+    // Steers sent while the turn got ready.
+    for (const text of turn.steers) agent.inject(text)
 
     tokenBufRef.current = ''
     tokenCntRef.current = 0
@@ -469,8 +660,9 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
       const wasEmpty = tokenBufRef.current === ''
       tokenBufRef.current += token
       tokenCntRef.current += token.length
+      // A reply may start inside a thought whose <think> was in the prompt; not with thinking off.
       if (wasEmpty) {
-        streamInThinkingRef.current = true
+        streamInThinkingRef.current = !thinkingOff()
       }
       if (
         streamInThinkingRef.current &&
@@ -549,6 +741,7 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
         dangerous,
         once,
         rule,
+        subagent,
       }: {
         toolCall: ToolCall
         reason: string
@@ -556,10 +749,13 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
         dangerous?: boolean
         once?: boolean
         rule?: string
+        /** A subagent's step asks: its name, shown on the card. */
+        subagent?: string
       }) => {
         permissionRef.current = true
+        goal.refresh()
         yieldAsk()
-        setConfirm({ toolCall, reason, diffPreview, dangerous, once, rule })
+        setConfirm({ toolCall, reason, diffPreview, dangerous, once, rule, ...(subagent ? { subagent } : {}) })
         emitState()
       },
     )
@@ -587,6 +783,10 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
     agent.on('notice', (text: string) => {
       addMsg({ type: 'thinking', content: text })
     })
+    // A subagent's steps hang off its task step, as a branch of their own (HistoryItem).
+    agent.on('subagent', (e: SubagentEvent) => {
+      if (e.kind === 'tool_call' || e.kind === 'tool_result') setMessages((prev) => withSubStep(prev, e))
+    })
     agent.on('usage', ({ contextTokens }: { contextTokens: number }) => {
       setContextTokens(contextTokens)
     })
@@ -595,7 +795,12 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
       pushLive(`${verb} ${target}`.trim(), chunk)
     })
     agent.on('injection', ({ message }: { message: string }) => {
-      // Already shown in the UI when inject() was called; just acknowledge
+      // The model has it now: it shows in the transcript, and the history keeps it among the steps.
+      const i = turn.steers.indexOf(message)
+      if (i >= 0) turn.steers.splice(i, 1)
+      toolMsgsRef.current.push({ role: 'user', content: `[User message during task]: ${message}` })
+      addMsg({ type: 'text', content: STEER_MARK + message })
+      syncQueue()
     })
     agent.on('error', (msg: string) => {
       if (tokenFlushRef.current) {
@@ -615,11 +820,15 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
         aborted,
         tokenCount: actualTokenCount,
         tokensPerSec,
+        inputTokens,
+        model,
       }: {
         response: string
         aborted?: boolean
         tokenCount?: number
         tokensPerSec?: number
+        inputTokens?: number
+        model?: string
       }) => {
         endLive()
         if (tokenFlushRef.current) {
@@ -640,6 +849,8 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
             content: response,
             tokenCount: actualTokenCount || charCount || undefined,
             tokensPerSec,
+            ...(inputTokens ? { inputTokens } : {}),
+            ...(model ? { model } : {}),
             durationMs: agentStartTimeRef.current
               ? Date.now() - agentStartTimeRef.current
               : undefined,
@@ -662,12 +873,15 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
           else if (failed) settle(turn.delivered, new Error(turn.error))
           else settle(turn.delivered, answer ?? '')
         }
+        // A run ctrl+c stopped already ended its turn (and paused the goal).
+        const current = turnRef.current === turn
         endTurn(turn)
-        // Also after a denied or timed-out permission (aborted); ctrl+c has emptied the queue already.
-        if (taskQueueRef.current.length > 0) {
-          const next = taskQueueRef.current.shift()!
-          setTimeout(() => (typeof next === 'string' ? handleSubmit(next) : startDelivered(next)), 50)
-        }
+        reclaimSteers(turn)
+        // Also after a denied or timed-out permission (aborted). After ctrl+c your messages wait, paused;
+        // and a stopped run that ends late never starts anything while a newer turn runs.
+        if (turnRef.current === null) advanceQueue()
+        syncQueue()
+        if (current) goal.turnEnded({ stopReason: failed ? 'error' : 'end_turn', tokens: actualTokenCount })
       },
     )
     // The state update of a compaction may not have reached s yet.
@@ -684,7 +898,7 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
       addMsg({ type: 'done', content: 'Switched to build mode to carry out the plan. File changes still ask for your permission.' })
     }
     agent
-      .run(modelInput, cwd, allAtts, runMode, convHistory, chatIdRef.current, { delivered: !!delivered })
+      .run(modelInput, cwd, allAtts, runMode, convHistory, chatIdRef.current, { delivered: !!delivered, ...(thinkingCtl?.get() ? { thinking: thinkingCtl.get() } : {}) })
       .catch((err: Error) => {
         setAgentStatus('error')
         addMsg({ type: 'error', content: String(err) })
@@ -692,8 +906,13 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
         lastAnswerRef.current = null
         if (turn.delivered) settle(turn.delivered, new Error(String(err)))
         endTurn(turn)
-        // Nothing runs the queue after a crash: the agents waiting get their answer now.
+        // Nothing runs the queue after a crash: the agents waiting get their answer now,
+        // and your messages wait, paused, until you resume them.
         for (const d of dropDelivered()) settle(d, new Error(String(err)))
+        goal.turnEnded({ stopReason: 'error' })
+        reclaimSteers(turn)
+        if (taskQueueRef.current.length) pausedRef.current = true
+        syncQueue()
         if (s.current.messages.length > 3 && !crashCompactRef.current) {
           crashCompactRef.current = true
           addMsg({ type: 'text', content: '> [auto-compact after crash]' })
@@ -746,6 +965,29 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
         return
       }
 
+      // ── /vim ──────────────────────────────────────────────────────────────────
+      if (input === '/vim') {
+        const on = !prefs(cm.get()).vimMode
+        cm.set({ ui: { ...cm.get().ui, vimMode: on } })
+        addMsg({
+          type: 'done',
+          content: on ? 'Vim mode on: esc for normal mode, i to type again. /vim turns it off.' : 'Vim mode off.',
+        })
+        cm.addHistory(input)
+        setHistory(cm.getHistory())
+        return
+      }
+
+      // ── /theme: the terminal's colours ────────────────────────────────────────
+      if (input === '/theme' || input.startsWith('/theme ')) {
+        const reply = themeCommand(input.slice('/theme'.length), (name) => cm.set({ theme: name }))
+        if (reply.kind === 'info') showInfo(reply.title, reply.lines)
+        else addMsg({ type: reply.kind, content: reply.text })
+        cm.addHistory(input)
+        setHistory(cm.getHistory())
+        return
+      }
+
       // ── /new ──────────────────────────────────────────────────────────────────
       if (input === '/new') {
         if (isRunning) {
@@ -757,7 +999,14 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
         setAttachments([])
         setInfoScroll(0)
         setContextTokens(0)
+        // The old chat's background commands end with it, and so do your messages waiting in it.
+        jobs.stopOwner(chatIdRef.current)
+        clearQueued()
+        // The goal belongs to the chat that ends here.
+        goal.clear()
         chatIdRef.current = newChatId()
+        thinkingCtl?.set(undefined)
+        btwCtl?.reset()
         titleRef.current = ''
         emitState()
         return
@@ -843,31 +1092,23 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
         return
       }
 
-      // ── /diff ─────────────────────────────────────────────────────────────────
-      if (input === '/diff') {
-        const git = (args: string[]) =>
-          new Promise<string | null>((resolve) =>
-            execFile('git', args, { cwd, maxBuffer: 20 * 1024 * 1024, windowsHide: true }, (err, out) =>
-              resolve(err ? null : out),
-            ),
-          )
-        const stat = await git(['diff', 'HEAD', '--stat', '--no-color'])
-        if (stat === null) {
-          addMsg({ type: 'error', content: 'This folder is not a git repository, so there is no diff to show.' })
-          return
-        }
-        const diff = (await git(['diff', 'HEAD', '--no-color'])) ?? ''
-        if (!diff.trim()) {
-          addMsg({ type: 'command', commandTitle: 'diff', content: '  No changes since the last commit.' })
-          return
-        }
-        const lines = diff.replace(/\n$/, '').split('\n')
-        showInfo('diff', [
-          ...stat.replace(/\n$/, '').split('\n').map((l) => '  ' + l.trim()),
-          '',
-          ...lines.slice(0, 3000),
-          ...(lines.length > 3000 ? [`  … ${lines.length - 3000} more lines`] : []),
-        ])
+      // ── /diff: what the agent changed in this chat, comments, revert (diffCommand.ts) ──
+      if (input === '/diff' || input.startsWith('/diff ')) {
+        await diffCommand(input.slice('/diff'.length), {
+          owner: chatIdRef.current,
+          cwd,
+          running: s.current.isRunning,
+          say: (title, lines) => addMsg({ type: 'command', commandTitle: title, content: lines.join('\n') }),
+          error: (text) => addMsg({ type: 'error', content: text }),
+          info: (title, lines) => showInfo(title, lines),
+          ask: (question) => new Promise<boolean>((resolve) => setConfirm({
+            toolCall: { tool: 'diff', arguments: {} }, reason: question, once: true, answer: resolve,
+          })),
+          // As if typed: it waits for the turn to end when one runs.
+          send: (text) => { setTimeout(() => handleSubmit(text), 10) },
+        })
+        cm.addHistory(input)
+        setHistory(cm.getHistory())
         return
       }
 
@@ -892,18 +1133,55 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
         return
       }
 
+      // ── /context ──────────────────────────────────────────────────────────────
+      if (input === '/context') {
+        const { convHistory, attachments, contextTokens, contextLimit } = s.current
+        const report = contextReport({ cwd, mode, history: convHistory, pending: attachments, limit: contextLimit, lastRequest: contextTokens })
+        showInfo('context', contextLines(report, (process.stdout.columns || 80) - 8))
+        cm.addHistory(input)
+        setHistory(cm.getHistory())
+        return
+      }
+
+      // ── /usage [today|7d|30d] ─────────────────────────────────────────────────
+      if (input === '/usage' || input.startsWith('/usage ')) {
+        const range = parseUsageRange(input.slice('/usage'.length))
+        if (!range) addMsg({ type: 'error', content: 'Usage: /usage today, /usage 7d or /usage 30d.' })
+        else showInfo('usage', usageLines(collectUsage(range), (process.stdout.columns || 80) - 8))
+        cm.addHistory(input)
+        setHistory(cm.getHistory())
+        return
+      }
+
+      // ── /search <words> ───────────────────────────────────────────────────────
+      // Every chat on this computer: titles, your messages and the answers.
+      if (input === '/search' || input.startsWith('/search ')) {
+        const r = await searchCommand(input.slice('/search'.length), process.stdout.columns || 80)
+        if (r.ok) showInfo('search', r.lines)
+        else addMsg({ type: 'error', content: r.error })
+        cm.addHistory(input)
+        setHistory(cm.getHistory())
+        return
+      }
+
       // ── /rules ────────────────────────────────────────────────────────────────
       if (input === '/rules') {
-        const { text, sources } = loadInstructions(cwd)
+        const { text, sources, skipped = [] } = loadInstructions(cwd)
         showInfo(
           'rules',
           sources.length
-            ? [`**Sent with every task: ${sources.join(', ')}**`, '', ...text.split('\n')]
+            ? [
+                `**Sent with every task: ${sources.join(', ')}**`,
+                ...skipped.map((k) => `  Not sent again: ${k.file}, ${k.reason}`),
+                '',
+                ...text.split('\n'),
+              ]
             : [
                 '  No project instructions yet.',
                 '',
-                '  /init                    Create LOCALCODE.md in this folder',
+                '  /init                    Create LOCALCODE.md in this folder (AGENTS.md and CLAUDE.md are read too)',
                 '  ~/.localcode/LOCALCODE.md  Instructions for every project',
+                '  /remember --global <note>  Add a note there (or start the prompt with # !)',
               ],
         )
         return
@@ -1117,7 +1395,13 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
         setMessages([])
         setConvHistory([])
         setInfoScroll(0)
+        jobs.stopOwner(chatIdRef.current)
+        clearQueued()
+        // The goal belongs to the chat that ends here.
+        goal.clear()
         chatIdRef.current = newChatId()
+        thinkingCtl?.set(undefined)
+        btwCtl?.reset()
         return
       }
 
@@ -1130,9 +1414,88 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
 
       // ── /mcp ──────────────────────────────────────────────────────────────────
       if (input === '/mcp' || input.startsWith('/mcp ')) {
+        // /mcp add <template> and /mcp remove <name>: shown first, asked on the card, then written.
+        const handled = await mcpAddCommand(input.slice(4), {
+          cwd,
+          say: (title, lines) => addMsg({ type: 'command', commandTitle: title, content: lines.join('\n') }),
+          error: (text) => addMsg({ type: 'error', content: text }),
+          ask: (question) => new Promise<boolean>((resolve) => setConfirm({
+            toolCall: { tool: 'mcp_add', arguments: {} }, reason: question, once: true, answer: resolve,
+          })),
+        })
+        if (handled) {
+          cm.addHistory(input)
+          setHistory(cm.getHistory())
+          return
+        }
         const r = mcpCommand(input.slice(4), cwd)
         if (r.ok) showInfo('mcp', r.lines)
         else addMsg({ type: 'error', content: r.lines.join(' ') })
+        cm.addHistory(input)
+        setHistory(cm.getHistory())
+        return
+      }
+
+      // ── /goal: a goal the agent works toward over many turns ──────────────────
+      if (input === '/goal' || input.startsWith('/goal ')) {
+        const reply = goalCommand(input.slice('/goal'.length), goal)
+        addMsg({ type: reply.kind, content: reply.text })
+        cm.addHistory(input)
+        setHistory(cm.getHistory())
+        if (reply.kind === 'done') reply.then?.()
+        return
+      }
+
+      // ── /voice: dictation into the prompt through your Whisper server ─────────
+      if (input === '/voice' || input.startsWith('/voice ')) {
+        cm.addHistory(input)
+        setHistory(cm.getHistory())
+        terminalVoice().command(input.slice('/voice'.length), (kind, text) => addMsg({ type: kind, content: text }))
+        return
+      }
+
+      // ── /think: thinking on, off or a level for this chat ────────────────────
+      if (input === '/think' || input.startsWith('/think ')) {
+        const reply = thinkCommand(input.slice('/think'.length), chatThinking(thinkingCtl?.get(), cm.get().llm.thinking), thinkingCtl?.support() ?? null)
+        if (reply.kind === 'done' && reply.set) thinkingCtl?.set(reply.set)
+        addMsg({ type: reply.kind, content: reply.text })
+        cm.addHistory(input)
+        setHistory(cm.getHistory())
+        return
+      }
+
+      // ── /threads: parallel threads this session coordinates ──────────────────
+      if (input === '/threads' || input.startsWith('/threads ')) {
+        const rest = input.slice('/threads'.length)
+        cm.addHistory(input)
+        setHistory(cm.getHistory())
+        const reply = await threadsCommand(rest, {
+          coordinator: chatIdRef.current,
+          cwd: cwdRef.current,
+          prompt: (text, display) => {
+            // A turn runs: the command waits in line and comes back through here.
+            if ((s.current.isRunning && agentRef.current) || turnRef.current) {
+              taskQueueRef.current.push(display)
+              syncQueue()
+              return
+            }
+            void runTaskRef.current?.(display, { skill: 'threads', content: text })
+          },
+          confirm: (question) => new Promise<boolean>((resolve) => setConfirm({
+            toolCall: { tool: 'threads', arguments: {} }, reason: question, once: true, answer: resolve,
+          })),
+        })
+        if (reply.kind === 'info') showInfo(reply.title, reply.lines)
+        else if (reply.kind !== 'planning') addMsg({ type: reply.kind, content: reply.text })
+        setThreadsView(threadManager.view(chatIdRef.current))
+        return
+      }
+
+      // ── /jobs: commands running in the background ─────────────────────────────
+      if (input === '/jobs' || input.startsWith('/jobs ')) {
+        const reply = jobsCommand(input.slice('/jobs'.length))
+        if (reply.kind === 'info') showInfo(reply.title, reply.lines)
+        else addMsg({ type: reply.kind, content: reply.text })
         cm.addHistory(input)
         setHistory(cm.getHistory())
         return
@@ -1307,6 +1670,8 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
         } else {
           setMessages(loaded)
           setConvHistory(conversationFrom(loaded))
+          // Its goal comes back too, paused.
+          goal.load(loadGoalFile(cm.autosaveName(cwd)))
         }
         return
       }
@@ -1316,6 +1681,24 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
       // "#" only for one line: a pasted Markdown text goes to the model.
       if (/^\/remember(\s|$)/.test(input) || (input.startsWith('#') && !input.includes('\n'))) {
         const note = input.startsWith('#') ? input.replace(/^#+/, '') : input.replace(/^\/remember/, '')
+        // "/remember --global note" and "# !note": a note for every project, in ~/.localcode/LOCALCODE.md.
+        const everywhere = input.startsWith('#') ? (/^\s*!/.test(note) ? note.replace(/^\s*!/, '') : null) : globalNote(note)
+        if (everywhere !== null) {
+          const g = rememberGlobal(everywhere)
+          if (g.ok) {
+            const [, ...extra] = rememberGlobalReply(g).split('\n')
+            addMsg({
+              type: 'command',
+              commandTitle: g.already ? 'already noted for every project' : 'noted for every project',
+              content: [`  ${g.note}`, `  in ${GLOBAL_FILE_LABEL}`, ...extra.map((l) => `  ${l}`)].join('\n'),
+            })
+          } else {
+            addMsg({ type: 'error', content: g.error })
+          }
+          cm.addHistory(input)
+          setHistory(cm.getHistory())
+          return
+        }
         const r = remember(cwd, note)
         if (r.ok) {
           const [, ...extra] = rememberReply(r).split('\n')
@@ -1355,6 +1738,45 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
             addMsg({ type: 'error', content: `Could not create LOCALCODE.md: ${(err as Error).message}` })
           }
         }
+        cm.addHistory(input)
+        setHistory(cm.getHistory())
+        return
+      }
+
+      // ── /btw: a side question, answered in a card; the chat keeps none of it ──
+      const aside = btwQuestion(input)
+      if (aside !== null && btwCtl) {
+        btwCtl.ask(aside)
+        return
+      }
+
+      // ── /fork, /branch ────────────────────────────────────────────────────────
+      if (/^\/(?:fork|branch)(?:\s|$)/.test(input)) {
+        await tuiForkCommand(input, {
+          cwd,
+          title: titleRef.current,
+          running: s.current.isRunning,
+          messages: s.current.messages,
+          conv: s.current.convHistory,
+          marks: rewindMarks.current,
+          sessions: { list: () => cm.listSessions(), save: (name, msgs) => cm.saveSession(name, msgs) },
+          apply: (plan, title) => {
+            for (const t of plan.dropped) rewindMarks.current.delete(t)
+            const conv = plan.conv ?? conversationFrom(plan.messages)
+            setMessages(plan.messages)
+            setConvHistory(conv)
+            s.current = { ...s.current, messages: plan.messages, convHistory: conv }
+            titleRef.current = title
+            emitState()
+          },
+          moveTo: (dir) => {
+            cwdRef.current = dir
+            setCwd?.(dir)
+            try { process.chdir(dir) } catch { /* the shown paths stay absolute */ }
+          },
+          say: (title, lines) => addMsg({ type: 'command', commandTitle: title, content: lines.map((l) => `  ${l}`).join('\n') }),
+          error: (text) => addMsg({ type: 'error', content: text }),
+        })
         cm.addHistory(input)
         setHistory(cm.getHistory())
         return
@@ -1548,6 +1970,21 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
           setModelList(list)
           setModelLoading(false)
         })()
+        return
+      }
+      // /model <name> (tab lists the server's models): the model for the current mode, as the picker sets it.
+      if (input.startsWith('/model ')) {
+        const name = input.slice('/model '.length).trim()
+        const cfg = cm.get().llm
+        if (mode === 'build') {
+          cm.setLLM({ model: name })
+          addMsg({ type: 'done', content: `Switched to ${name}` })
+        } else {
+          cm.setLLM({ modeModels: { ...cfg.modeModels, [mode]: name } })
+          addMsg({ type: 'done', content: `${mode} mode now uses ${name} (build mode keeps ${cfg.model}). /model reset goes back.` })
+        }
+        cm.addHistory(input)
+        setHistory(cm.getHistory())
         return
       }
 
@@ -1792,6 +2229,7 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
             '**Attachments**',
             '  /attach                        Attach file or image (@-picker)',
             '  @path/to/file                  Include file in message',
+            '  ctrl+v  /  alt+v               Attach the image on the clipboard',
             '',
             '**Session**',
             '  /session                       List saved sessions',
@@ -1805,16 +2243,27 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
             '  /export [file]                 Save the conversation as Markdown',
             '  /init                          Create LOCALCODE.md (project instructions)',
             '  /remember <note>   # <note>    Add a note to the project instructions',
-            '  /rules                         Show the project instructions',
+            '  /remember --global <note>      Add a note for every project (or # !<note>)',
+            '  /search <words>                Find words in every chat on this computer',
+            '  /rules                         Show the project instructions (LOCALCODE.md, AGENTS.md, CLAUDE.md)',
+            '  /context                       What fills the context window',
+            '  /usage [today|7d|30d]          Tokens, models, speed and tools, counted on this computer',
             '  /skills                        List skills, /skills on|off <name>',
             '  /mcp                           MCP servers and their tools, /mcp on|off <name>',
+            '  /jobs                          Commands running in the background, /jobs stop <id>',
+            '  /goal <what to reach>          Work toward it over many steps, /goal pause|resume|clear',
             '  /compact                       Summarize & compress conversation (automatic from 85% context)',
+            '  /btw <question>                A side question in a card; the chat keeps none of it',
+            '  /fork [n] [worktree]           Go on in a copy of the chat (up to your message n)',
             '',
             '**Changes**',
             '  /undo                          Revert the last file change',
             '  /undo all                      Revert every change of the last task',
             '  /rewind                        Go back to one of your messages (esc esc)',
-            '  /diff                          What changed since the last commit',
+            '  /diff                          What the agent changed in this chat',
+            '  /diff comment <file>:<line> …  A comment on a line; /diff send sends them',
+            '  /diff revert <file> [<n>]      Take a file, or change n of it, back (asks first)',
+            '  /diff git                      Everything since the last commit',
             '  /review                        Let the agent review those changes',
             '  /worktree                      Work on a separate branch in its own folder',
             '  /worktree review|merge         Its diff, or merge it into the branch it came from',
@@ -1858,6 +2307,10 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
             '  ctrl+l                         Clear screen and chat',
             '  ctrl+k                         Clear input line',
             '  ↑ ↓                            Lines in the prompt, then input history',
+            '  ctrl+r                         Search your earlier prompts, from every chat',
+            '  /vim                           Vim keys in the prompt (esc normal, i insert)',
+            '  /theme [name]                  Colours: dark, light, contrast or yours from ~/.localcode/themes',
+            '  ctrl+t  /  /think on|off|auto  Thinking for this chat (models that can think)',
             '  tab                            Autocomplete / cycle build → plan → debug',
             '  wheel  /  PgUp PgDn            Scroll the conversation',
             '  drag                           Select text, it is copied when you let go',
@@ -1871,6 +2324,8 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
             '  /plugin install <path>         Install plugin',
             '  /plugin remove <name>          Uninstall a plugin',
             '  /plugin reload                 Reload all plugins',
+            '',
+            ...commandsHelpLines(cwd, reservedCommands()),
           ])
           break
         case 'doctor':
@@ -1959,19 +2414,15 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
             break
           }
 
-          // Expanded once; a skill command (also a queued one, which comes back
-          // through here) is a task of its own, never a mid-run note.
-          const skillCmd = expandSkillCommand(input, cwd, reservedCommands())
+          // Expanded once; your command or a skill command (also a queued one, which
+          // comes back through here) is a task of its own, never a mid-run note.
+          const skillCmd = expandPromptCommand(input, cwd, reservedCommands())
 
           // turnRef: a delivered prompt still loading its files is a turn too.
+          // Enter queues: it runs when this turn ends (tab steers it into the turn instead).
           if ((isRunning && agentRef.current) || turnRef.current) {
-            if (agentRef.current && !skillCmd && input.length < 120) {
-              agentRef.current.inject(input)
-              addMsg({ type: 'text', content: `> [btw] ${input}` })
-            } else {
-              taskQueueRef.current.push(input)
-              addMsg({ type: 'text', content: `> [queued] ${input}` })
-            }
+            taskQueueRef.current.push(input)
+            syncQueue()
             break
           }
 
@@ -1989,12 +2440,13 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
           }
 
           // An unknown "/word" is a mistyped command, not a prompt for the model,
-          // unless it names a skill. A skill only the untrusted folder has gets the trust hint.
+          // unless it names one of your commands or a skill. One only the untrusted
+          // folder has gets the trust hint.
           if (/^\/[\w-]+(\s|$)/.test(input) && !skillCmd) {
             const word = input.split(/\s/)[0]
             addMsg({
               type: 'error',
-              content: untrustedSkillHint(word.slice(1), cwd) ?? `Unknown command: ${word}. Type /help for the list.`,
+              content: untrustedSkillHint(word.slice(1), cwd) ?? untrustedCommandHint(word.slice(1), cwd) ?? `Unknown command: ${word}. Type /help for the list.`,
             })
             return
           }
@@ -2056,7 +2508,12 @@ export function useSlashCommands(opts: SlashCommandsOptions) {
     setInputValue(ownText(msg))
   }
 
-  return { handleSubmit, cancelDelivered, stopCompaction, rewindItems, rewindPreview, applyRewind }
+  return {
+    handleSubmit, cancelDelivered, stopCompaction, rewindItems, rewindPreview, applyRewind,
+    queue, steer, resumeQueue, takeBackQueued, clearQueued,
+    goal: goalView, persistGoal, loadGoal: () => goal.load(loadGoalFile(cm.autosaveName(cwdRef.current))),
+    threads: threadsView,
+  }
 }
 
 /** A message you typed (not another agent's, not a note like "> [btw]"). */

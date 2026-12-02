@@ -16,6 +16,11 @@ const { checkpoints } = await import('../../src/agent/checkpoints')
 const { loadChat, saveChat } = await import('../../src/core/chatStore')
 const { REVIEW_PROMPT } = await import('../../src/shared/prompts')
 const { ConfigManager } = await import('../../src/config/ConfigManager')
+const { ACP_COMMANDS } = await import('../../src/acp/commands')
+const { CHAT_COMMANDS } = await import('../../src/acp/server')
+/** The built-in commands the menu lists before the skills: in a project chat, and in a chat without a folder. */
+const BUILTIN = ACP_COMMANDS.map((c) => c.name)
+const CHAT_BUILTIN = CHAT_COMMANDS.map((c) => c.name)
 
 type Update = { sessionId: string; update: { sessionUpdate: string; [k: string]: any } }
 
@@ -98,8 +103,8 @@ describe('ACP server', () => {
     const s: any = await client.request('session/new', { cwd: mkdtempSync(join(tmpdir(), 'lc-acp-cwd-')), mcpServers: [] })
     await client.request('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: '/a do it' }] })
     const cmds = updates.find((u) => u.update.sessionUpdate === 'available_commands_update')!.update.availableCommands
-    expect(cmds.map((c: any) => c.name)).toEqual(['undo', 'compact', 'review', 'init', 'remember', 'a'])
-    expect(cmds[5].description).toBe('d'.repeat(100))
+    expect(cmds.map((c: any) => c.name)).toEqual([...BUILTIN, 'a'])
+    expect(cmds[BUILTIN.length].description).toBe('d'.repeat(100))
     expect(made[0][0].runs[0].instruction).toMatch(/Skill body\.[\s\S]*for this task: do it$/)
     const second = setup()
     await second.client.request('session/load', { sessionId: s.sessionId, cwd: process.cwd() })
@@ -197,7 +202,7 @@ describe('ACP server', () => {
       await tick()
       const lists = () => updates.filter((u) => u.update.sessionUpdate === 'available_commands_update')
         .map((u) => u.update.availableCommands.map((c: any) => c.name))
-      expect(lists()).toEqual([['undo', 'compact', 'review', 'init', 'remember', 'first']])
+      expect(lists()).toEqual([[...BUILTIN, 'first']])
 
       // Unchanged skills: no new list.
       await client.request('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: 'one' }] })
@@ -206,12 +211,12 @@ describe('ACP server', () => {
       // Edited on disk (or in the TUI) meanwhile: the list follows after the turn.
       put('second')
       await client.request('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: 'two' }] })
-      expect(lists()).toEqual([['undo', 'compact', 'review', 'init', 'remember', 'first'], ['undo', 'compact', 'review', 'init', 'remember', 'first', 'second']])
+      expect(lists()).toEqual([[...BUILTIN, 'first'], [...BUILTIN, 'first', 'second']])
 
       // A plugin command takes the name: the skill is not offered.
       globalCommandRegistry.addCommand({ cmd: '/second', description: 'P', handler: async () => ({ type: 'done', content: '' }) }, 'acp-test')
       await client.request('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: 'three' }] })
-      expect(lists().at(-1)).toEqual(['undo', 'compact', 'review', 'init', 'remember', 'first'])
+      expect(lists().at(-1)).toEqual([...BUILTIN, 'first'])
     } finally {
       globalCommandRegistry.removePluginCommands('acp-test')
       rmSync(root, { recursive: true, force: true })
@@ -732,8 +737,11 @@ describe('ACP server', () => {
       const t: any = await client.request('session/new', { cwd: proj, _meta: { localcode: { kind: 'chat' } } })
       await tick()
       const cmds = (id: string) => updates.find((u) => u.sessionId === id && u.update.sessionUpdate === 'available_commands_update')!.update.availableCommands
-      expect(cmds(s.sessionId).map((c: any) => c.name)).toEqual(['compact', 'chat-skill'])
-      expect(cmds(t.sessionId).map((c: any) => c.name)).toEqual(['compact', 'chat-skill'])
+      // A chat has no folder: nothing that works on one.
+      expect(CHAT_BUILTIN).toEqual(expect.arrayContaining(['compact', 'context']))
+      for (const n of ['undo', 'review', 'init', 'remember']) expect(CHAT_BUILTIN).not.toContain(n)
+      expect(cmds(s.sessionId).map((c: any) => c.name)).toEqual([...CHAT_BUILTIN, 'chat-skill'])
+      expect(cmds(t.sessionId).map((c: any) => c.name)).toEqual([...CHAT_BUILTIN, 'chat-skill'])
 
       await client.request('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: 'hi' }] })
       const scratch = join(home, '.localcode', 'scratch')
@@ -755,7 +763,7 @@ describe('ACP server', () => {
       await second.client.request('session/prompt', { sessionId: s.sessionId, prompt: [{ type: 'text', text: 'more' }] })
       expect(second.made[0][0].runs[0].cwd).toBe(scratch)
       const loadedCmds = second.updates.find((u) => u.update.sessionUpdate === 'available_commands_update')!.update.availableCommands
-      expect(loadedCmds.map((c: any) => c.name)).toEqual(['compact', 'chat-skill'])
+      expect(loadedCmds.map((c: any) => c.name)).toEqual([...CHAT_BUILTIN, 'chat-skill'])
 
       // A code chat still needs its folder, and an unknown kind is refused.
       await expect(client.request('session/new', { _meta: { localcode: { kind: 'code' } } })).rejects.toMatchObject({ code: -32602 })

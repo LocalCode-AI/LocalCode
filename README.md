@@ -94,6 +94,30 @@ Ask about a library, an API or a release and it searches the web, opens the righ
 - **Long files get written in parts**, so one huge answer can't get cut off and lost.
 - **A to-do list keeps it on track.** For a task with three or more steps the model writes a checklist and ticks it off as it goes. You see it on the thread (open, running, done), it updates in place, and it is saved with the chat. The desktop app gets it as an ACP plan.
 - **`ctrl+c` really stops the model**, so your next request doesn't wait behind the abandoned one.
+- **Thinking on or off, per chat.** Reasoning models (Qwen3, DeepSeek R1, gpt-oss, Magistral ...) can answer without thinking first, or think longer: `ctrl+t` or `/think on|off|auto` (gpt-oss: `low`, `medium`, `high`). The status line shows it, the default is **thinking** in `/settings`. The switch only appears where the server really understands it, see below.
+
+### Subagents keep the context small
+
+For a wide search or a question that needs many files read, the agent hands the work to a subagent. It starts with a fresh context, works through its own steps and gives back only a short report, so the small context window of a local model is spent on what matters.
+
+- **explore** only looks: it reads, searches, lists and fetches from the web.
+- **general** has the agent's tools. Each step asks like the agent's own, follows your permission rules and hooks, and the card says which subagent asks. Denying a step stops the task.
+
+On the thread a subagent is an indented branch with its own steps. Once it is done the branch folds back into its row and the report shows. A subagent never starts another one, stops after 25 steps or 10 minutes, and stops with the turn. `/context` counts only what reaches the main chat.
+
+Your own subagents are Markdown files in `~/.localcode/agents` (a project's in `.localcode/agents`, only in a folder you trust):
+
+```markdown
+---
+name: reviewer
+description: Reviews a change for bugs and missing tests
+tools: read_file, search_files, git_diff
+model: qwen3-coder-30b
+---
+Read the diff, then report bugs and missing tests, the most important first.
+```
+
+Without `tools` a subagent may only look; `tools: all` gives it the agent's tools. It runs on the chat's model, or on the one it names when your server has it.
 
 ### You stay in control
 
@@ -101,7 +125,10 @@ Ask about a library, an API or a release and it searches the web, opens the righ
 - **Permission rules** like Claude Code's: allow `npm test` for good, always ask before `git push`, never run `rm -rf`. See `/permissions`.
 - **`/undo`** reverts the last file change, **`/undo all`** everything the last task touched.
 - **Rewind to any message.** `/rewind` (or `esc esc`) lists your messages: go back with the chat and the files, the chat only, or the files only. The message comes back to the prompt to edit.
+- **Review what it changed.** `/diff` shows every file the agent changed in this chat, each change numbered. Comment on lines with `/diff comment <file>:<line> <text>` and send them all with `/diff send`; take a file or one change back with `/diff revert <file> [<n>]`.
 - **A branch of its own.** `/worktree` (or `localcode --worktree`) lets the agent work on a new branch in a separate folder. Your folder stays as it is until you review and merge; or keep the branch for later, or discard it.
+- **Side questions.** `/btw <question>` asks about the chat in a card over the prompt, even while the agent works. No tools, and neither the question nor the answer joins the chat.
+- **Fork a chat.** `/fork` (or `/branch`) goes on in a copy of the conversation; the original stays as a saved session.
 - **Plan mode** (`tab`) reads your code and writes a plan without changing anything. Say *"go"* and it builds.
 
 ### It knows your project
@@ -114,13 +141,55 @@ Drop a `LOCALCODE.md` into your repo (or run `/init`) and it goes along with eve
 - Keep functions small; no classes.
 ```
 
-To add a rule on the go, type `# use pnpm, not npm` (or `/remember use pnpm, not npm`). It lands as a bullet point in `LOCALCODE.md`, which is created if the project has none.
+To add a rule on the go, type `# use pnpm, not npm` (or `/remember use pnpm, not npm`). It lands as a bullet point in `LOCALCODE.md`, which is created if the project has none. An `AGENTS.md` or `CLAUDE.md` you already have is read too.
+
+A note for every project goes in `~/.localcode/LOCALCODE.md`: type `# !answer in German` (or `/remember --global answer in German`). These notes go with every task, in quick chats too; where a project's own rules say otherwise, the project wins. `/rules` and `/context` show them, and the desktop app lists, adds and removes them in Settings > Agent > Memory.
+
+### Find anything you talked about
+
+`/search pnpm workspace` looks through every chat on this computer, LocalCode's and those with other agents: titles, your messages and the answers (not tool output). Each chat that has all the words shows with the place it was found, the words lit up. In the desktop app the search sits in the palette (Ctrl+K) and the sidebar; Enter opens the chat at that place. Chats are read once and kept in memory until they change, so searching thousands of chats stays quick. Nothing leaves your computer (ACP: `_localcode/chats/search` with `query` and an optional `limit`; a newer search stops the one before it).
+
+### Your own slash commands
+
+A Markdown file in `~/.localcode/commands` is a command of your own: `review-pr.md` becomes `/review-pr`. Its text is the prompt, with `$ARGUMENTS` (everything after the command) and `$1` to `$9` (one word or "quoted text" each) filled in:
+
+```markdown
+---
+description: Review a pull request
+argument-hint: <number> [focus]
+---
+Review pull request #$1 with gh. Look closely at $2.
+```
+
+`/review-pr 42 "the auth part"` sends that prompt. Your commands show up in the `/` menu, in `/help` and in the desktop app. A project's own go in `.localcode/commands` and count only in a folder you trust. Built-in commands keep their names: a file named like one is not used, and `/help` says so. A command wins over a skill of the same name.
+
+### What fills the context
+
+`/context` shows how full the model's context window is and with what: the system prompt, project rules, skills, tool descriptions (MCP included), the conversation and attached files, as a bar and in numbers.
+
+### What you used
+
+`/usage` counts what LocalCode did on this computer, for today, the last 7 days (default) or the last 30 days (`/usage today`, `/usage 30d`): turns and their time, tokens written and read per day, each model's median speed in tokens per second, tool calls by kind, files and lines changed, and chats by area, other agents included. It reads only what LocalCode keeps anyway (your saved chats and terminal sessions); nothing is sent anywhere and there is no telemetry. Since this version each turn also keeps when it ended, the model that ran and the prompt tokens the server reported. Older turns have no model and are dated by their chat's last change, and `/usage` says so instead of guessing. Chats with other agents count their own tokens, so only the number of those chats shows. The desktop app has the same numbers as a Usage page with charts (ACP: `_localcode/usage` with `range` and an optional `timeZone`, and the `/usage` command for other ACP clients).
 
 ### Skills
 
 A skill is a folder with a `SKILL.md` in it: a name, one line on when to use it, and the instructions (the [Agent Skills](https://agentskills.io) format). The agent sees the list and loads a skill when a task calls for it, and `/skill-name <task>` runs one straight away. `/skills` lists them; `/skills off <name>` and `/skills on <name>` switch one.
 
 Your own skills go in `~/.localcode/skills` or `~/.agents/skills`. A project's `.localcode/skills` and `.agents/skills` count only in a folder you trust (`/trust .`).
+
+### Dev servers in the background
+
+The agent can start a command that keeps running, like a dev server or a watcher, and go on working while it runs. It reads the new output when it needs it and stops the command when it is done. A background command asks like any other command and follows your permission rules. At most five run at once, and they all end with the chat or when LocalCode quits, child processes included. The footer says when something runs; `/jobs` lists them with their runtime, shows the newest output (`/jobs bg1`) and stops one (`/jobs stop bg1`). In the desktop app they sit above the prompt, with their output and a stop button.
+
+When such a command prints an address on this computer (a dev server's `http://localhost:5173/`, also `127.0.0.1`, `[::1]`, and `0.0.0.0` read as localhost), the agent notes it on the command, and the desktop app offers to open it in its preview. Files the agent wrote or read open there too: an HTML page, an SVG or a picture comes from a small file server of the agent's own, started on first use on 127.0.0.1 with a random secret in the address. It serves the chat's folder only, answers GET and HEAD, has no folder listings, never hands out dot files or dot folders (`.env`, `.git`) or anything outside the folder (links that point out included), and a page served from it may load only from that same folder, nothing from the internet. Markdown goes to the app as text. The server ends with the agent (ACP: `_localcode/preview/serve` with `sessionId` and `path`; background commands carry `urls`).
+
+### Goals that run over many steps
+
+`/goal make all parser tests pass` gives the chat a goal the agent works toward on its own, turn after turn. After each turn a short check asks the model whether the goal is reached; if not, the next turn starts with what the check found missing. It stops when the goal is met, when its budget is used up, or when you step in: `Ctrl+C` or `/goal pause` pauses it, `/goal resume` goes on, `/goal clear` drops it. The budget is 20 steps unless you give one: `--steps 10`, `--time 30m`, `--tokens 200k`. Permissions still ask as always, and the goal waits visibly while one does. Only you (or the budget) stop and start a goal; the model just answers the check. The line above the prompt shows the goal, where it stands and its budget. The goal is saved with the chat and comes back paused after a restart (`/continue`), never running on its own. In the desktop app it sits above the composer with Pause, Resume, Edit and Clear (ACP: `_localcode/goal/*` and the `_localcode/goal` notification).
+
+### Threads: a goal split into parallel chats
+
+`/threads add a config parser with docs and tests` makes the chat a coordinator: the model looks at the project and proposes threads, each with a title, a task that stands on its own and who does it. Nothing starts before you confirm: `/threads` shows the plan, `/threads start` starts it, `/threads drop` drops it (in the desktop app you change titles, tasks and agents right on the plan). Each thread then runs as a chat of its own on a branch of its own (`localcode/<title>`, a git worktree as with `/worktree`). How many run at once is the setting **threads at once**: 1 by default, because a local model serves one request at a time; raise it only when your server serves several (for Ollama, `OLLAMA_NUM_PARALLEL`). The others wait in line, and the line above the prompt shows where each thread stands. The coordinator hears on its own when a thread is done, fails or waits for you, and once all are done it sums up. A thread's permission card comes up in your terminal marked with the thread's name, with allow once or deny. `/threads 2` shows thread 2 with its report and conversation, `/threads send 2 <text>` writes to it, `/threads stop [n]` stops one or all, and `/threads review|merge|keep|discard 2` handles its branch like `/worktree` (merge asks first and never forces a conflict). The coordinator's model has the same tools (`threads_start`, `threads_status`, `thread_result`, `thread_send`); what it sends a thread is marked as not yours, so every step it leads to asks. In the desktop app a thread can also go to Claude Code, Codex, Gemini CLI or opencode; those work in your folder, without a branch of their own. Uncommitted changes in your folder are not part of the threads' branches. ACP: `_localcode/threads/*` and the `_localcode/threads/changed` notification.
 
 ### Hooks
 
@@ -129,6 +198,8 @@ Your own commands at agent events, like Claude Code's hooks: format every file t
 ### MCP servers
 
 Give the agent more tools from any [MCP](https://modelcontextprotocol.io) server: GitHub, a database, your issue tracker. Same config format as Claude Code, so an existing `.mcp.json` works as it is. A call asks first and shows the server, the tool and its arguments, until you allow that tool for good. `/mcp` lists the servers and their tools. See *MCP servers* under [Docs](#docs).
+
+**A browser for the agent:** `/mcp add browser` (or **Add browser** in the desktop app under Settings, Integrations, MCP servers) adds Microsoft's Playwright MCP server, so the agent can open web pages, click, type and read them. Nothing is installed or started before you say yes: you first see the exact command, `npx @playwright/mcp@0.0.86 --isolated` (the version is pinned; `--isolated` keeps the browser profile in memory, so nothing it visits stays on disk). It needs Node.js 20 or newer, and npx downloads the package the first time it starts. Each of its tools asks before it runs, like every MCP tool. `/mcp off browser` turns it off, `/mcp remove browser` removes it.
 
 ### Talk to your other agents
 
@@ -152,6 +223,22 @@ localcode --json --allow edit --allow "npm test" "make the tests pass" | jq -r .
 
 The exit code is 0 when the task finished, 1 when it failed or something was denied, and 2 for bad arguments.
 
+### Automations: tasks on a schedule
+
+An automation is a prompt (or `/review`, or one of your own slash commands) that runs in a project folder on a schedule: daily at a time, on weekdays at a time, every N hours, or once. Each run starts a new chat named `Automation: <name>, <date>`, so you can read what it did and carry on from there. You choose what a run may do without asking, with the same words as `--allow` (`edit`, `shell`, `git`, `web`, a tool, or a command such as `"npm test"`); everything else waits for your answer in the run's chat, never allowed on its own. Folders you trust and your permission rules count as in any chat.
+
+Automations run while LocalCode runs, in the desktop app (Automations in the sidebar or the palette): it lists them with their next run and last result, runs one now, turns them on and off, and tells you when a run is done, failed or waits for you. A time that passed while the app was closed runs once when it starts again, and the chat says it was late. LocalCode never touches your system's scheduler. To drive one from your own (cron, the Windows task scheduler), use `localcode automations run <name>`: it runs in that terminal, and what its list does not allow is denied, since nobody is there to ask.
+
+```bash
+localcode automations add "Nightly review" --prompt "/review" --weekdays 07:30 --allow "npm test"
+localcode automations add "Dependencies" --cwd ~/code/api --prompt "check for outdated packages and list them" --every 24h --mode plan
+localcode automations list
+localcode automations run "Nightly review"
+localcode automations remove Dependencies
+```
+
+They are kept in `~/.localcode/automations.json` with their newest runs. Times are the local time of your computer, summer time included. ACP: `_localcode/automations/*` and the `_localcode/automations/run` and `_localcode/automations/changed` notifications.
+
 ### Everything one keystroke away
 
 `ctrl+p` searches commands, models, saved sessions and files in one list. `?` shows every shortcut. Sessions save automatically, and `localcode --continue` picks up where you left off.
@@ -160,6 +247,20 @@ The exit code is 0 when the task finished, 1 when it failed or something was den
   <img src="docs/media/palette.png" width="760" alt="The ctrl+p palette listing commands next to the session sidebar" />
 </p>
 
+### Typing the prompt
+
+`ctrl+f` (or `/find <text>`) finds text in the chat on screen: every hit is lit up and the view jumps to the newest; `enter` ends typing, then `n` and `N` (or the arrows) jump to the older and newer hit, `/` edits the search again and `esc` closes it. `tab` completes what follows a command too: `/mode b`, `/model ` lists the server's models, `/theme `, `/think `, `/session load `, `/mcp on `, `/jobs stop `, `/goal ... --` for the budget, and your own commands offer the choices of their `argument-hint` (`[staging|prod]`) and show the rest of it faintly.
+
+`ctrl+r` searches the prompts you sent before, in every chat and folder: type to filter, `enter` puts one back into the prompt, `esc` leaves it as it was. `ctrl+v` (or `alt+v`, since many terminals paste text on `ctrl+v` themselves) attaches the image on your clipboard, like `/attach` does with a file. It uses PowerShell on Windows, `osascript` on macOS and `wl-paste` or `xclip` on Linux. Turn on **vim mode** in `/settings` (or type `/vim`) for vim keys in the prompt: `esc` for normal mode with `h j k l w b e 0 $ x dd cw u`, and `i a A I o` to type again.
+
+The line under the prompt shows the model, the branch, how full the context is and how fast the last answer came. Set your own command as `statusLine` in `~/.localcode/config.json` and it shows the first line that command prints instead (see Settings below).
+
+### Dictation with your own Whisper server
+
+Speak instead of typing: the audio goes to a speech server you run yourself and the text lands in the prompt, not sent. Any server with the OpenAI endpoint `/v1/audio/transcriptions` works: [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (its `whisper-server` answers on `/inference`, so set `http://127.0.0.1:8080/inference`), [speaches](https://github.com/speaches-ai/speaches) (faster-whisper-server) or LocalAI. Set it in `/settings` under Integrations: **transcription server** (for example `http://127.0.0.1:8080`; a bare address gets `/v1/audio/transcriptions`, a full path such as whisper.cpp's `/inference` is kept), **transcription model** (the name your server knows, `whisper-1` if empty) and **dictation language** (`auto`, `de` or `en`). Nothing is downloaded and nothing goes to the cloud: the audio is sent to that one address (redirects are not followed), kept in memory only and never saved.
+
+In the terminal, `/voice` starts recording and `/voice` again stops it; `/voice cancel` drops it. It records with [SoX](https://sourceforge.net/projects/sox/) (`sox` on PATH; on Windows for example `winget install ChrisBagwell.SoX`) or, on macOS and Linux, with ffmpeg; without one `/voice` says what to install. The line above the prompt shows the time and how to stop. In the desktop app the mic button in the composer (or `Ctrl+Shift+D`) does the same (ACP: `_localcode/voice/transcribe`, `_localcode/voice/result`, `_localcode/voice/cancel`, `_localcode/voice/status`).
+
 ### The mouse just works
 
 Point at a step to light it up, click it to see its full output, click an answer to copy it. Drag over any text and it is on your clipboard when you let go.
@@ -167,6 +268,31 @@ Point at a step to light it up, click it to see its full output, click an answer
 <p align="center">
   <img src="docs/media/mouse.png" width="760" alt="Text selected with the mouse in the conversation, the footer saying copied 3 lines" />
 </p>
+
+### Colours for your terminal
+
+`/theme` lists the themes and `/theme <name>` switches at once: **dark** (the original), **light** (dark ink for a light terminal) and **contrast** (brighter text and accents on a dark terminal). Your own go into `~/.localcode/themes/` as JSON files, in the same format the desktop app exports, so a theme you made there works here too. The terminal keeps its own background; the theme's `bg` tells which tones read on it. Text stays readable whatever the colours: tones that would be too faint are moved until they read. A file that is not a theme is skipped and `/theme` says why; a theme that is gone falls back to dark. The choice is the setting `theme` in `/settings`.
+
+<!-- theme-example -->
+```json
+{
+  "name": "Harbor",
+  "base": "dark",
+  "colors": {
+    "bg": "#0F141A",
+    "panel": "#1B232C",
+    "text": "#D5DCE3",
+    "muted": "#9EAAB6",
+    "border": "#27313B",
+    "blue": "#5CB3FF",
+    "green": "#7FD3A6",
+    "red": "#F07F86",
+    "brass": "#E6BE6A"
+  }
+}
+```
+
+`base` is `dark`, `light`, `winter` or `contrast`; a colour you leave out comes from it. Every colour is a hex value (`#RRGGBB` or `#RGB`), anything else in the file (like the app's `snow`) is ignored, and a value that is not a hex colour refuses the file.
 
 ### Every setting in one place
 
@@ -221,7 +347,9 @@ LocalCode starts with Ollama on `localhost:11434`. `/settings` (or `/connect`) s
 | Mouse wheel / `PgUp` `PgDn` | Scroll the conversation (`Esc` jumps back to the latest) |
 | Drag | Select text; it is copied when you let go |
 | Click | On a step: open its output. On an answer: copy it. On your message: edit it again |
+| `Ctrl+F` | Find text in this chat: `n` / `N` or the arrows jump between hits, `Esc` closes |
 | `Ctrl+O` | Show the full reasoning of the last answer |
+| `Ctrl+T` | Thinking on, off or a level for this chat (models that can think) |
 | `Ctrl+B` | Show the full tool output of the last task |
 | `?` | Show all shortcuts (with an empty input) |
 | `Ctrl+C` | Stop the running agent / clear the input / quit |
@@ -231,7 +359,7 @@ LocalCode starts with Ollama on `localhost:11434`. `/settings` (or `/connect`) s
 
 **Shell passthrough**: start a line with `$` or `!` to run it directly, e.g. `$ npm test`.
 
-**Talk to it while it works**: type and press Enter while the agent is running. Short messages reach it right away; longer ones run after the current task.
+**Talk to it while it works**: type while the agent is running. `Enter` queues the message: it waits above the prompt and goes out when the turn ends. `Tab` steers instead: the agent gets the message before its next step and the chat shows it as you, steering. `↑` on an empty prompt takes the last queued message back to edit or clear it. `Ctrl+C` stops the turn and pauses the queue instead of dropping it; `Enter` on an empty prompt sends what waits, a second `Ctrl+C` clears it. A steer the agent never got because the turn ended first runs next, so nothing you type is lost. In the desktop app (ACP) the same works through `_localcode/steer` and the `_localcode/queue` notification.
 
 </details>
 
@@ -250,6 +378,8 @@ Type `/` to open the searchable command picker.
 | `/connect` | Open the server connection popup |
 | `/init` | Create a `LOCALCODE.md` with project instructions |
 | `/remember <note>` | Add a note to the project instructions as a bullet point (shortcut: start the prompt with `#`) |
+| `/remember --global <note>` | Add a note for every project to `~/.localcode/LOCALCODE.md` (shortcut: `# !`) |
+| `/search <words>` | Find words in every chat on this computer: titles, your messages, the answers |
 | `/continue` | Pick up the last session in this folder (also: `localcode --continue`) |
 | `/new` | Start a new conversation |
 | `/retry` | Send your last message again |
@@ -258,7 +388,12 @@ Type `/` to open the searchable command picker.
 | `/undo` | Revert the agent's last file change |
 | `/undo all` | Revert every file change of the last task |
 | `/rewind` | Go back to one of your messages: chat and files, chat only or files only (also `esc esc`) |
-| `/diff` | Show what changed since the last commit |
+| `/btw <question>` | A side question about the chat, answered in a card (`←→` earlier ones, `esc` closes); the chat keeps none of it |
+| `/fork [n] [worktree]` | Go on in a copy of the chat, up to your message `n` if given; the original stays as a session (also `/branch`) |
+| `/diff` | Show what the agent changed in this chat, file by file, each change numbered |
+| `/diff comment <file>:<line> <text>` | A comment on a line (or `<file>:<from>-<to>`); `/diff comments` lists them, `/diff send` sends them to the agent as your message, `/diff clear` drops them |
+| `/diff revert <file> [<n>]` | Take the file, or its change `n`, back to how it was before this chat (asks first) |
+| `/diff git` | Show everything since the last commit (git diff) |
 | `/review` | Let the agent review your uncommitted changes |
 | `/worktree` | Work on a new branch `localcode/<name>` in a separate folder (also: `localcode --worktree`); again for its status |
 | `/worktree review` | Show what the branch changed against the branch it came from |
@@ -276,8 +411,13 @@ Type `/` to open the searchable command picker.
 | `/config url <url>` | Override the server base URL |
 | `/config temperature <0-1>` | Adjust model temperature |
 | `/rules` | Show the project instructions the agent gets |
+| `/context` | What fills the context window: system prompt, rules, skills, tools, conversation, attachments |
+| `/usage [today\|7d\|30d]` | Tokens, models, speed, tools and changed files, counted on this computer |
 | `/tools` | List the tools the agent can use in this mode |
 | `/keys` | Keyboard shortcuts |
+| `/vim` | Vim keys in the prompt on or off |
+| `/theme [name]` | List the colour themes, or switch to one: dark, light, contrast or yours from `~/.localcode/themes` |
+| `/think on|off|auto` | Thinking for this chat (also `low`, `medium`, `high`); `ctrl+t` switches it too |
 | `/doctor` | Check server connectivity and config |
 | `/version` | Your version, how it was installed and the newest release |
 | `/update` | Install the newest LocalCode, right from the app |
@@ -288,6 +428,7 @@ Type `/` to open the searchable command picker.
 | `/lsp def <file>:<line>:<col>` | Where a symbol is defined |
 | `/skills` | List skills; `/skills on <name>` and `/skills off <name>` switch one |
 | `/<skill-name> <task>` | Run a task with that skill |
+| `/<your-command> <arguments>` | Run one of your own commands (`~/.localcode/commands`, a trusted project's `.localcode/commands`) |
 | `/trust <path>` | Trust a folder: auto-approve all write ops inside it |
 | `/trust` | List all trusted paths |
 | `/trust remove <path>` | Remove trust from a folder |
@@ -295,9 +436,24 @@ Type `/` to open the searchable command picker.
 | `/permissions allow\|ask\|deny <rule>` | Add a rule, e.g. `/permissions allow shell(npm test)` |
 | `/permissions remove <rule>` | Remove one of your rules |
 | `/hooks` | List your hooks and the project's |
+| `/jobs` | Commands running in the background, with their runtime |
+| `/jobs <id>` | The newest output of one, e.g. `/jobs bg1` |
+| `/jobs stop <id>\|all` | Stop one, or all of them |
+| `/goal <what to reach>` | Work toward a goal over many turns; `--steps 10`, `--time 30m`, `--tokens 200k` set the budget (default 20 steps) |
+| `/goal` | Show the goal, where it stands and its budget |
+| `/goal pause\|resume\|clear` | Pause it after the running step, go on, or drop it |
+| `/voice` | Dictate: record, `/voice` again puts the text in the prompt (needs a transcription server in `/settings`) |
+| `/voice cancel` | Drop the recording |
+| `/threads <goal>` | Split a goal into threads that run in parallel, each on its own branch; you confirm the plan first |
+| `/threads` | The plan and where each thread stands; `start` or `drop` the proposed plan |
+| `/threads <n>` | Thread n with its report and conversation; `send <n> <text>`, `stop [n]`, `resume`, `review\|merge\|keep\|discard <n>` |
 | `/mcp` | MCP servers: state, tools, and why one failed |
 | `/mcp on\|off <name>` | Turn a server on or off (on also allows a project's server) |
 | `/mcp restart <name>` | Start a server again |
+| `/mcp add browser` | Add the ready-made browser server (Playwright); shows the exact command and asks first |
+| `/mcp remove <name>` | Remove one of your servers from config.json (asks first) |
+| `/model <name>` | Use this model in the current mode (`tab` lists the server's models) |
+| `/find <text>` | Find text in this chat, like `ctrl+f` |
 | `/plugin` | List installed plugins |
 | `/plugin install <path>` | Install a plugin |
 | `/clear` | Clear the chat |
@@ -421,9 +577,11 @@ When a plan is ready, just say so (*"go"*, *"implement it"*, *"mach nach Plan"*,
 <details>
 <summary><b>Project instructions: <code>LOCALCODE.md</code></b></summary>
 
-A `LOCALCODE.md` in the project folder is sent with every task. Put build and test commands, conventions and things to avoid in it. `/init` creates one to fill in. Without it, an `AGENTS.md` is used if there is one. `/remember <note>` or a prompt starting with `#` adds a bullet point to whichever of the two is in use (and creates `LOCALCODE.md` if neither is); it only ever writes inside the project folder.
+A `LOCALCODE.md` in the project folder is sent with every task. Put build and test commands, conventions and things to avoid in it. `/init` creates one to fill in. An `AGENTS.md` and a `CLAUDE.md` (the files Codex and Claude Code read) go along too, in that order after `LOCALCODE.md`. A file that only repeats another one is sent once: the same file under two names, the same text, or a `CLAUDE.md` that only imports `@AGENTS.md`. Together the project files get at most 12,000 characters; `/rules` shows what is sent and what was left out.
 
-Preferences for all projects go in `~/.localcode/LOCALCODE.md`. The sidebar shows which files are active (`rules`). Keep them short, because they share the context window with the task.
+`/remember <note>` or a prompt starting with `#` adds a bullet point to `LOCALCODE.md` (or to `AGENTS.md` when that is the only one), and creates `LOCALCODE.md` if neither is there. It never writes to `CLAUDE.md`, and only ever inside the project folder.
+
+Preferences for all projects go in `~/.localcode/LOCALCODE.md`: `/remember --global <note>` or a prompt starting with `# !` adds one as a bullet point. They come first, quick chats get them too, and where a project's rules say otherwise the project's rules win. The file has the same 12,000 character budget as a project's rules. In the desktop app, Settings > Agent > Memory lists the notes (the file's top-level bullet points) to add and remove; other text in the file stays as you wrote it. The sidebar shows which files are active (`rules`). Keep them short, because they share the context window with the task.
 
 </details>
 
@@ -446,9 +604,25 @@ With `"toolMode": "auto"` (the default), LocalCode checks once per model with a 
 </details>
 
 <details>
+<summary><b>Thinking on or off</b></summary>
+
+Each chat has its own setting: **auto** (the server decides, the default), **on**, **off**, or for models that think in levels **low**, **medium**, **high**. `ctrl+t` cycles through what the model takes, `/think` sets it, and the desktop app shows a small switch next to the model. The default for new chats is **thinking** in `/settings` (`"thinking"` under `"llm"` in the config file). LocalCode asks the server once per model what it understands, and offers only that:
+
+| Server | How it is detected | What is sent |
+|---|---|---|
+| Ollama | `/api/show` (`thinking` or the `thinking` capability) | `think: true`, `false` or `"low"`, `"medium"`, `"high"` (gpt-oss can not turn thinking off) |
+| LM Studio 0.4.8 or newer | `/api/v1/models` (`capabilities.reasoning`) | `reasoning_effort`, `"none"` for off |
+| llama.cpp (`llama-server --jinja`) | `/props` (the chat template) | `chat_template_kwargs: {"enable_thinking": ...}`, or `reasoning_effort` for templates with levels |
+| vLLM, Jan, LocalAI | they do not say | nothing: no switch, the model thinks as it always does |
+
+With thinking off, a model that still writes an empty `<think></think>` shows no empty thought.
+
+</details>
+
+<details>
 <summary><b>Context, sessions and undo</b></summary>
 
-The last 20 turns stay in context. The sidebar shows how much of the model's context window is in use; from 80 % on, LocalCode suggests `/compact` to summarize and free it up. Once a request uses 85 % of the window, LocalCode compacts on its own before your next prompt (never in the middle of a task) and says so in the conversation. Turn it off with **compact automatically** in `/settings`.
+The last 20 turns stay in context. The sidebar shows how much of the model's context window is in use, and `/context` what it is made of (an estimate at about 4 characters a token, next to the server's own count of the last request); from 80 % on, LocalCode suggests `/compact` to summarize and free it up. Once a request uses 85 % of the window, LocalCode compacts on its own before your next prompt (never in the middle of a task) and says so in the conversation. Turn it off with **compact automatically** in `/settings`.
 
 Every conversation is saved per project folder, and `localcode --continue` (or `/continue`) picks it up again.
 
@@ -456,7 +630,13 @@ Before the agent changes a file, LocalCode keeps a copy: `/undo` reverts the las
 
 `/rewind` (or `esc esc` on an empty prompt) goes back further: pick one of your messages, newest first, then **Chat and files**, **Chat only** or **Files only**. The chat loses that message and everything after it, and the message comes back to the prompt so you can edit and send it again. Files go back to how they were before that message. If you changed one of them yourself since the agent did, LocalCode names it before going back, so nothing of yours is overwritten without you seeing it. The file checkpoints are kept per chat in `~/.localcode/checkpoints` (files up to 5 MB, the latest 200 turns, removed with the chat or after 30 days untouched), so a chat in the desktop app can still go back after a restart. A session picked up with `/continue` can rewind its chat, but not its files.
 
+`/diff` shows what the agent changed in this chat: every file its tools wrote, against how the file was before the chat first changed it, with each change numbered and the line numbers of the file as it is now. On a branch of its own it shows everything the branch changed, also what shell commands wrote. Comment on what you see with `/diff comment src/app.ts:12 Use the config here` (or a range, `src/app.ts:10-14`), collect as many as you like, and `/diff send` sends them to the agent as one message of yours, with the file, the lines and your comment (while it works, the message waits for the turn to end). `/diff revert src/app.ts` takes a file back, `/diff revert src/app.ts 2` only its second change; both ask first, and a file that changed since you looked is never overwritten. The desktop app shows the same in its changes view, through `_localcode/changes/list`, `_localcode/changes/summary` and `_localcode/changes/revert`. `/diff git` still shows everything since the last commit.
+
 For bigger work, let the agent work on a branch of its own: `/worktree` in a git repository (or `localcode --worktree` at the start) creates a git worktree with a new branch `localcode/<name>` from the commit your folder is on. It lives in `~/.localcode/worktrees`, outside your repository, so it never shows up in your `git status`, your searches or your builds. Uncommitted changes in your folder are not part of it. When you are done, `/worktree review` shows the diff, `/worktree merge` merges into the branch it came from (it asks first, commits what is not committed yet, and merges nothing when the two conflict), `/worktree keep` keeps the branch and removes the folder, and `/worktree discard` deletes both. Nothing is merged, pushed or deleted on its own.
+
+`/btw <question>` is for a quick side question while you work: the model sees the conversation (and, while a task runs, what it did so far) but gets no tools, and the answer shows in a card over the prompt. Neither the question nor the answer joins the chat, so the next task's context stays as it was. A follow-up `/btw` sees your last few side questions; `←` and `→` page through them, `esc` closes the card and stops an answer still coming. The desktop app asks the same through `_localcode/btw`.
+
+`/fork` (or `/branch`) copies the conversation and goes on in the copy, named after the chat with "(fork)". The original is saved as a session (`/session load <name>` brings it back). `/fork 2` copies only up to your second message and its answer. A fork copies the conversation, not your files; in a session on its own branch, `/fork worktree` gives the fork a new branch that starts where the original's is, uncommitted changes included. While the agent works, `/fork` saves what is finished as a session and the agent goes on where it is. A goal comes along paused. In the desktop app (`_localcode/chats/fork`) the fork is a new chat next to the original. Chats with Claude Code, Codex and the other agents cannot be forked.
 
 </details>
 
@@ -467,9 +647,9 @@ For bigger work, let the agent work on a branch of its own: `/worktree` in a git
 
 | Group | Settings |
 |---|---|
-| Model and server | server (LM Studio, Ollama, OpenAI compatible), address, model, temperature, answer length, tool calls |
+| Model and server | server (LM Studio, Ollama, OpenAI compatible), address, model, temperature, answer length, tool calls, thinking (the default for new chats) |
 | Agent | install language servers, permission rules, trusted folders, project rules |
-| Interface | animations, mouse, bell, update check |
+| Interface | animations, mouse, bell, vim mode, theme, status line, status line command, update check |
 | Integrations | Discord status (off until you turn it on), hooks (listed; you edit them in the file) |
 
 Everything is stored in `~/.localcode/config.json`, which you can also edit by hand:
@@ -491,6 +671,14 @@ Everything is stored in `~/.localcode/config.json`, which you can also edit by h
 
 Turn **mouse** off to give the mouse back to your terminal (its own selection then works as usual). Turn **animations** off for slow connections such as SSH.
 
+The status line under the prompt can run your own command, as in Claude Code:
+
+```json
+{ "statusLine": { "type": "command", "command": "node /path/to/status.js", "timeoutMs": 2000 } }
+```
+
+The command gets the session as JSON on stdin (`model.id`, `workspace.current_dir`, `git.branch`, `context.percent`, `tokens_per_second`, `mode`, `status`), runs again when one of them changes, and its first line of output is shown, colours included. A command that takes longer than `timeoutMs` (default 2 seconds) is stopped. It is read only from your own config file, so a project can never set one. `"statusLine": false` hides the line.
+
 </details>
 
 <details>
@@ -498,7 +686,7 @@ Turn **mouse** off to give the mouse back to your terminal (its own selection th
 
 - Read, write, edit, move, copy and delete files
 - Search inside files and find files by name
-- Run shell commands (PowerShell on Windows, bash on Linux/macOS)
+- Run shell commands (PowerShell on Windows, bash on Linux/macOS), also in the background for dev servers and watchers
 - Run the project's tests and type checker
 - Git status, diff, log, branches, stash and commits
 - Web search, fetching pages, HTTP requests

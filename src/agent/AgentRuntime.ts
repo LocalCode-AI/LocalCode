@@ -8,7 +8,7 @@ import { Message, ToolCall, ToolResult, Attachment, ToolSchema, NativeToolCall, 
 import { LLMRouter } from '../llm/LLMRouter'
 import { unreachableHelp } from '../llm/providerInfo'
 import { toolsFor } from './toolSchemas'
-import { loadInstructions } from './projectInstructions'
+import { globalInstructions, loadInstructions } from './projectInstructions'
 import { executeTool } from './tools'
 import { planEdit } from './tools/fuzzyEdit'
 import { writeHunksTool } from './tools/filesystem'
@@ -19,9 +19,11 @@ import { ConfigManager } from '../config/ConfigManager'
 import { CommandGuard } from '../security/CommandGuard'
 import { addUserRule, permissionDecision, suggestRule } from '../security/permissionRules'
 import { MAX_AGENT_ITERATIONS } from '../shared/constants'
-import { CHAT_CONVERSATIONAL_PROMPT, CONVERSATIONAL_SYSTEM_PROMPT, chatSystemPrompt, systemPrompt } from '../shared/prompts'
+import { CHAT_CONVERSATIONAL_PROMPT, CONVERSATIONAL_SYSTEM_PROMPT, chatSystemPrompt, subagentSystemPrompt, systemPrompt } from '../shared/prompts'
+import { EXPLORE_TOOLS, TASK_TOOL, availableSubagents, clipReport, subagentAllows, subagentCatalog, subagentLimits, taskSchema, type SubagentDef } from './subagents'
 import { activateSkill, catalogBudget, enabledSkills, skillCatalog } from '../skills/skills'
 import { HUB_TOOLS, agentName, approveSend, checkStart, sendApproved } from '../hub/tools'
+import { THREAD_TOOLS, coordinatorSection, threadSchemas, threads } from './threads'
 import { prefs } from '../shared/settings'
 import { UNTRUSTED_LSP } from '../lsp/LspManager'
 import { globalRegistry } from '../plugins/registry.js'
@@ -50,6 +52,13 @@ const READ_ONLY_TOOLS = new Set([
   'agents_list', 'agent_read',
   // Writes only the chat's to-do list.
   'todo_write',
+  // Read and stop only background commands this chat started; starting one is a run_shell call and asks like one.
+  'shell_output', 'shell_stop',
+  // Starts a subagent (agent/subagents.ts): its own steps ask like the agent's.
+  'task',
+  // A coordinator's threads (agent/threads.ts): starting only proposes a plan the user confirms,
+  // and what it sends a thread is labelled as not the user's, so the thread's steps ask.
+  'threads_start', 'threads_status', 'thread_send', 'thread_result',
 ])
 
 /** Tools that start a language server (LspManager). */
@@ -67,6 +76,10 @@ export const PLAN_ALLOWED_TOOLS = new Set([
   'lsp_check', 'lsp_hover', 'lsp_definition',
   'web_search', 'web_fetch', 'use_skill',
   'agents_list', 'agent_read',
+  // A subagent started while planning plans too: its steps are held to this list.
+  'task',
+  // A coordinator may propose threads and read their state while it plans.
+  'threads_start', 'threads_status', 'thread_result',
 ])
 
 /**
@@ -84,6 +97,8 @@ export interface RunOptions {
    * not count.
    */
   delivered?: boolean
+  /** This chat's thinking setting; unset: the default from the config (llm.thinking). */
+  thinking?: import('../llm/thinking').ThinkingSetting
 }
 
 /** All a chat may call; the hub's two only while the hub is on. */
@@ -101,10 +116,24 @@ export class AgentRuntime extends EventEmitter {
   private injectionQueue: string[] = []
   /** Aborted with the task: kills the commands its tools started. */
   private toolCtl = new AbortController()
+  /** Set when this runtime is a subagent (agent/subagents.ts): what it is and may call. */
+  private readonly sub: SubRun | null
+  /** The subagent running now (task tool): confirm and abort reach it. */
+  private child: AgentRuntime | null = null
+  /** A step of the subagent was denied: the task stops as after a denied step of its own. */
+  private subStop: { response: string; aborted: true } | null = null
+  /** This run's mode and whether another agent asked for it, for the subagent it starts. */
+  private runMode: AgentMode = 'build'
+  private runDelivered = false
+  /** The model settings this run uses (its thinking setting too): a subagent it starts gets the same. */
+  private runLlm: LLMConfig | null = null
+  /** The run used all its steps (MAX_AGENT_ITERATIONS, a subagent's limit). */
+  private limitHit = false
 
-  constructor(opts: { toolPolicy?: ToolPolicy } = {}) {
+  constructor(opts: { toolPolicy?: ToolPolicy; sub?: SubRun } = {}) {
     super()
     this.toolPolicy = opts.toolPolicy ?? 'all'
+    this.sub = opts.sub ?? null
   }
 
   abort(): void {
@@ -114,6 +143,7 @@ export class AgentRuntime extends EventEmitter {
     this.requestCtl?.abort()
     // A running command would otherwise go on changing files after the stop.
     this.toolCtl.abort()
+    this.child?.abort()
     this.confirmResolve?.({ ok: false, trust: false })
     this.confirmResolve = null
   }
@@ -123,13 +153,23 @@ export class AgentRuntime extends EventEmitter {
    * `rejectHunks`: indexes of the diff preview's hunks not to write (only with approved).
    */
   confirm(approved: boolean, trustFolder = false, addRule = false, rejectHunks?: number[]): void {
+    // A card the running subagent asked for.
+    if (this.child) return this.child.confirm(approved, trustFolder, addRule, rejectHunks)
     this.confirmResolve?.({ ok: approved, trust: trustFolder, rule: addRule, reject: rejectHunks })
     this.confirmResolve = null
   }
 
-  /** Inject a mid-task user message — picked up on the next agent iteration. */
+  /**
+   * Steer: a user message for the running task, which the model gets before
+   * its next step ('injection' says when). One sent before run() waits for it.
+   */
   inject(message: string): void {
     this.injectionQueue.push(message)
+  }
+
+  /** Steer messages the model never got (the task ended first), taken out so they are not lost. */
+  undelivered(): string[] {
+    return this.injectionQueue.splice(0)
   }
 
   // ── Hooks (hooks-runtime): the user's commands around a turn and its tools ──
@@ -163,14 +203,21 @@ export class AgentRuntime extends EventEmitter {
   private async runTask(instruction: string, cwd?: string, attachments: Attachment[] = [], mode: AgentMode = 'build', history: Message[] = [], owner?: string, opts: RunOptions = {}): Promise<void> {
     const delivered = opts.delivered === true
     this.owner = owner
+    this.runMode = mode
+    this.runDelivered = delivered
+    this.limitHit = false
+    this.subStop = null
     const config = ConfigManager.getInstance().get()
-    // Plan / debug mode may run on a model of their own.
-    const llm = LLMRouter.forMode(config.llm, mode)
+    // Plan / debug mode may run on a model of their own; a subagent on the one it was given.
+    const llm = this.sub?.llm ?? withThinking(LLMRouter.forMode(config.llm, mode), opts.thinking)
+    this.runLlm = llm
     const workDir = cwd || config.workspaceDir || os.homedir()
     const chat = this.toolPolicy === 'web'
-    checkpoints.beginTask(owner)
+    // A subagent's file changes belong to the task that started it.
+    if (!this.sub) checkpoints.beginTask(owner)
     this.genTokens = 0
     this.genMs = 0
+    this.readTokens = 0
 
     // Build user content: file attachments as prepended context blocks
     const fileContext = attachments
@@ -209,7 +256,7 @@ export class AgentRuntime extends EventEmitter {
     // Short conversational inputs — skip the tool loop entirely
     // Only a fresh conversation takes the shortcut: mid-conversation, "ok" or
     // "yes" answer a question the agent asked and need the history and tools.
-    if (CONVERSATIONAL.test(instruction.trim()) && !attachments.length && history.length === 0 && !this.hookContext) {
+    if (CONVERSATIONAL.test(instruction.trim()) && !attachments.length && history.length === 0 && !this.hookContext && !this.sub) {
       this.emit('thinking')
       let fullResponse = ''
       const msgs: Message[] = [
@@ -234,35 +281,44 @@ export class AgentRuntime extends EventEmitter {
     const planMode = mode === 'plan'
 
     // Plugin tools can write, so they are not offered while planning or in a chat.
-    const registryTools = planMode || chat ? [] : globalRegistry.listTools()
+    const registryTools = planMode || chat ? [] : globalRegistry.listTools().filter((t) => this.subAllows(t.name))
     const pluginSection = registryTools.length > 0
       ? '\n\n### Plugin Tools\n' + registryTools
           .map(t => `- **${t.name}**: ${t.description}\n  {"tool": "${t.name}", "arguments": {}}`)
           .join('\n')
       : ''
     // MCP servers' tools (src/mcp), not while planning or in a chat: they reach beyond the folder.
-    const mcpTools = planMode || chat ? [] : await this.mcpTools(workDir, delivered)
+    // A subagent never asks to start a server: it gets those already allowed, if it may use them.
+    const mcpTools = planMode || chat || this.sub?.def.tools === EXPLORE_TOOLS ? [] : (await this.mcpTools(workDir, delivered || !!this.sub)).filter((t) => this.subAllows(t.name))
+    // Subagents the task tool may start; a subagent starts none.
+    const subagents = chat || this.sub ? [] : availableSubagents(workDir)
+    // A chat that coordinates threads (agent/threads.ts) gets their tools; a subagent never does.
+    const coordinator = !chat && !this.sub && threads.isCoordinator(owner)
 
     // Tools go through the server's function-calling API when the model
     // supports it — no JSON to get wrong in the answer text. Otherwise they
     // are described in the prompt and parsed from the reply (text mode).
     let native = await wantsNativeTools(llm)
-    // A chat has no project: no LOCALCODE.md, and the user's skills only.
-    const instructions = chat ? { text: '', sources: [] } : loadInstructions(workDir)
+    // A chat has no project: no LOCALCODE.md, only your notes for every project, and the user's skills only.
+    const instructions = chat ? globalInstructions() : loadInstructions(workDir)
     if (instructions.sources.length) this.emit('instructions', { sources: instructions.sources })
     // Sized to the model's window once the app or the ACP server has learned it.
     const skills = skillCatalog(enabledSkills(chat ? null : workDir), catalogBudget(LLMRouter.knownContextLength(llm)))
     const hubOn = prefs(config).hub
     const promptFor = (nativeTools: boolean) => chat
-      ? chatSystemPrompt({ native: nativeTools, skills, hub: hubOn })
-      : systemPrompt(mode, { native: nativeTools, instructions: instructions.text, skills, hub: hubOn }) + (nativeTools ? '' : pluginSection + mcpPromptSection(mcpTools))
+      ? chatSystemPrompt({ native: nativeTools, skills, hub: hubOn, preferences: instructions.text })
+      : this.sub
+        ? this.subPrompt(nativeTools, instructions.text, toolNames()) + (nativeTools ? '' : pluginSection + mcpPromptSection(mcpTools))
+        : systemPrompt(mode, { native: nativeTools, instructions: instructions.text, skills, hub: hubOn, ...(subagents.length ? { subagents: subagentCatalog(subagents) } : {}) }) + (nativeTools ? '' : pluginSection + mcpPromptSection(mcpTools)) + (coordinator ? coordinatorSection(nativeTools) : '')
     /** A chat's tools; the same test refuses any other call the model makes up. */
     const chatAllows = (name: string) => CHAT_TOOLS.has(name) && (hubOn || !HUB_TOOLS.has(name))
     const nativeTools: ToolSchema[] = [...toolsFor(
       (name) => (name !== 'use_skill' || !!skills) && (hubOn || !HUB_TOOLS.has(name)) && (!planMode || PLAN_ALLOWED_TOOLS.has(name))
-        && (!chat || chatAllows(name)),
+        && (!chat || chatAllows(name)) && this.subAllows(name),
       registryTools,
-    ), ...mcpSchemas(mcpTools)]
+    ), ...mcpSchemas(mcpTools), ...(subagents.length ? [taskSchema(subagents)] : []), ...(coordinator ? threadSchemas(planMode) : [])]
+    /** The names of the tools this run offers. */
+    const toolNames = () => nativeTools.map((t) => t.name)
     this.emit('tool_mode', { native })
 
     const messages: Message[] = [
@@ -272,7 +328,6 @@ export class AgentRuntime extends EventEmitter {
     ]
 
     this.emit('start', { instruction, cwd: workDir })
-    this.injectionQueue = []
     let accumulatedTokens = 0
     const debugMode = !!config.debugMode
     // Small models sometimes repeat the exact same call forever (seen: read_file
@@ -282,7 +337,7 @@ export class AgentRuntime extends EventEmitter {
     // Responses that tried to call a tool but couldn't be read, in a row.
     let unreadable = 0
 
-    for (let i = 0; i < MAX_AGENT_ITERATIONS; i++) {
+    for (let i = 0; i < (this.sub?.maxSteps ?? MAX_AGENT_ITERATIONS); i++) {
       if (this.aborted) {
         this.emitDone({ response: 'Task aborted by user.', aborted: true })
         return
@@ -461,6 +516,16 @@ export class AgentRuntime extends EventEmitter {
         this.emit('tool_call', { toolCall })
         this.emit('tool_result', { toolCall, result })
         reply(`Tool "${toolCall.tool}" was rejected. ${CHAT_REFUSAL} Do not call it again: answer the user without it, and tell them to open the project in Code if they need file or shell work.`)
+        continue
+      }
+
+      // A subagent calls only its own tools, and never starts another subagent.
+      if (!this.subAllows(toolCall.tool)) {
+        const error = toolCall.tool === TASK_TOOL ? 'A subagent cannot start another subagent.' : `Not available to the ${this.sub!.def.name} subagent.`
+        const result: ToolResult = { success: false, output: '', error }
+        this.emit('tool_call', { toolCall })
+        this.emit('tool_result', { toolCall, result })
+        reply(`Tool "${toolCall.tool}" was rejected: ${error} Do not call it again. Use only: ${toolNames().join(', ')}.`)
         continue
       }
 
@@ -676,12 +741,21 @@ export class AgentRuntime extends EventEmitter {
       // tokens in the first user message; images in later turns crash the tokenizer.
       reply(resultText(toolCall, result, !!call))
 
+      // A step of the subagent was denied: the task stops here, as after a denied step of its own.
+      if (this.subStop) {
+        const stop = this.subStop
+        this.subStop = null
+        this.emitDone(stop)
+        return
+      }
+
       if (fullResponse.includes('DONE:')) {
         const summary = extractDoneSummary(fullResponse)
         if (summary) { this.emitDone({ response: summary, tokenCount: accumulatedTokens || undefined }); return }
       }
     }
 
+    this.limitHit = true
     this.emitDone({ response: 'Reached maximum iteration limit.', tokenCount: accumulatedTokens || undefined })
   }
 
@@ -690,6 +764,8 @@ export class AgentRuntime extends EventEmitter {
   // of each completion), summed over the task — gives an honest tokens/s.
   private genTokens = 0
   private genMs = 0
+  /** Prompt tokens the server read over the task, as it counted them (0: it never said). */
+  private readTokens = 0
   /** The request in flight — aborted together with the task. */
   private requestCtl: AbortController | null = null
 
@@ -724,7 +800,10 @@ export class AgentRuntime extends EventEmitter {
       // close stand-in when they don't.
       this.genTokens += result.completionTokens ?? pieces
     }
-    if (result.totalTokens) this.emit('usage', { contextTokens: result.totalTokens })
+    if (result.totalTokens) {
+      this.readTokens += Math.max(0, result.totalTokens - (result.completionTokens ?? 0))
+      this.emit('usage', { contextTokens: result.totalTokens })
+    }
     return result
   }
 
@@ -734,7 +813,10 @@ export class AgentRuntime extends EventEmitter {
     // not counted (the sidebar shows the context in use).
     const tokenCount = this.genTokens || undefined
     // Sent by run() once the stop hooks are through.
-    this.finalDone = { ...payload, tokenCount, tokensPerSec }
+    // What /usage counts later: the prompt tokens read and the model that ran (agent's own data, kept locally).
+    const inputTokens = this.readTokens || undefined
+    const model = this.runLlm?.model || undefined
+    this.finalDone = { ...payload, tokenCount, tokensPerSec, ...(inputTokens ? { inputTokens } : {}), ...(model ? { model } : {}) }
   }
 
   /** A tool, between the user's preToolUse and postToolUse hooks. */
@@ -753,6 +835,9 @@ export class AgentRuntime extends EventEmitter {
     if (partly) {
       return writeHunksTool(String(toolCall.arguments.path || ''), partly.shown, partly.hunks, partly.rejected, workDir, this.owner)
     }
+    if (toolCall.tool === TASK_TOOL && !this.sub && this.toolPolicy !== 'web') return this.runSubagent(toolCall, workDir)
+    // Threads are the coordinator's own: a subagent never reaches them.
+    if (THREAD_TOOLS.has(toolCall.tool) && this.sub) return { success: false, output: '', error: `Not available to the ${this.sub.def.name} subagent.` }
     // A chat loads the user's skills only, never those of the folder it runs in.
     if (this.toolPolicy === 'web' && toolCall.tool === 'use_skill') {
       const r = activateSkill(String(toolCall.arguments.name || ''), null)
@@ -764,6 +849,104 @@ export class AgentRuntime extends EventEmitter {
   /** Live output of a running tool, for the UI. */
   private outputFor(toolCall: ToolCall): (chunk: string) => void {
     return (chunk: string) => this.emit('tool_output', { toolCall, chunk })
+  }
+
+  // ── Subagents (agent/subagents.ts) ──────────────────────────────────────────
+
+  /** Whether this run may call `tool`: always, unless it is a subagent. */
+  private subAllows(tool: string): boolean {
+    return !this.sub || subagentAllows(this.sub.def, tool)
+  }
+
+  /** A subagent's system prompt, its tools named. */
+  private subPrompt(native: boolean, instructions: string, tools: string[]): string {
+    const def = this.sub!.def
+    const readOnly = def.tools !== 'all' && [...def.tools].every((t) => EXPLORE_TOOLS.has(t))
+    return subagentSystemPrompt({ name: def.name, tools, readOnly, native, instructions, own: def.prompt })
+  }
+
+  /**
+   * The task tool: runs a subagent with a fresh context and returns its report.
+   * Its steps reach the UI as 'subagent' events, its permission cards as this
+   * runtime's own 'confirm_required' (marked with `subagent` and `parent`).
+   */
+  private async runSubagent(call: ToolCall, workDir: string): Promise<ToolResult> {
+    const fail = (error: string): ToolResult => ({ success: false, output: '', error })
+    if (this.child) return fail('A subagent is already running. Wait for its report.')
+    const defs = availableSubagents(workDir)
+    const name = String(call.arguments.agent ?? '').trim().toLowerCase() || 'explore'
+    const def = defs.find((d) => d.name === name)
+    if (!def) return fail(`There is no subagent "${name}". Available: ${defs.map((d) => d.name).join(', ')}.`)
+    const prompt = String(call.arguments.prompt ?? '').trim()
+    if (!prompt) return fail('The prompt is empty: say what the subagent should find or do, and what to report.')
+
+    const base = this.runLlm ?? LLMRouter.forMode(ConfigManager.getInstance().get().llm, this.runMode)
+    const llm = await this.subagentModel(def, base)
+    if (this.aborted) return fail('Stopped.')
+    const child = new AgentRuntime({ toolPolicy: this.toolPolicy, sub: { def, llm, maxSteps: subagentLimits.maxSteps } })
+    const send = (e: Record<string, unknown>) => this.emit('subagent', { parent: call, agent: def.name, ...e })
+    let steps = 0
+    let error = ''
+    child.on('tool_call', ({ toolCall }: { toolCall: ToolCall }) => { steps++; send({ kind: 'tool_call', toolCall }) })
+    child.on('tool_output', ({ toolCall, chunk }: { toolCall: ToolCall; chunk: string }) => send({ kind: 'tool_output', toolCall, chunk }))
+    child.on('tool_result', ({ toolCall, result }: { toolCall: ToolCall; result: ToolResult }) => send({ kind: 'tool_result', toolCall, result }))
+    child.on('notice', (text: string) => send({ kind: 'notice', text }))
+    child.on('error', (message: string) => { error = message })
+    // Its cards are asked here, in the same chat, marked as the subagent's.
+    child.on('confirm_required', (ask: Record<string, unknown>) => this.emit('confirm_required', { ...ask, subagent: def.name, parent: call }))
+
+    this.child = child
+    let timedOut = false
+    const timer = setTimeout(() => { timedOut = true; child.abort() }, subagentLimits.timeoutMs)
+    let done: { response?: string; aborted?: boolean } | null
+    try {
+      done = await child.runAsSubagent(prompt, workDir, this.runMode, this.owner, this.runDelivered, this.hookScope)
+    } catch (err) {
+      done = null
+      error = String(err)
+    } finally {
+      clearTimeout(timer)
+      this.child = null
+    }
+
+    const did = `${steps} ${steps === 1 ? 'step' : 'steps'}`
+    if (this.aborted) return fail('Stopped.')
+    if (timedOut) return fail(`The subagent ran out of time (${Math.round(subagentLimits.timeoutMs / 60_000)} min) after ${did}. Give it a narrower task.`)
+    if (done?.aborted) {
+      // One of its steps was denied: the whole task stops, as after a denied step of the agent's own.
+      this.subStop = { response: String(done.response || 'Task stopped: action denied by user.'), aborted: true }
+      return fail(this.subStop.response)
+    }
+    if (child.limitHit) return fail(`The subagent used all its ${subagentLimits.maxSteps} steps without a report. Give it a narrower task.`)
+    const report = clipReport(String(done?.response ?? ''))
+    if (!report) return fail(error || 'The subagent stopped without a report.')
+    return { success: true, output: report }
+  }
+
+  /** A subagent's model: the one its definition names when the server has it, else the chat's. */
+  private async subagentModel(def: SubagentDef, base: LLMConfig): Promise<LLMConfig> {
+    if (!def.model || def.model === base.model) return base
+    try {
+      const models = await Promise.race([
+        LLMRouter.listModels(base),
+        new Promise<string[]>((_, reject) => setTimeout(() => reject(new Error('timeout')), 5000).unref?.()),
+      ])
+      if (models.includes(def.model)) return { ...base, model: def.model }
+    } catch {}
+    this.emit('notice', `The ${def.name} subagent's model ${def.model} is not available, so it uses ${base.model}.`)
+    return base
+  }
+
+  /** Runs this runtime as a subagent: no turn hooks, no history; its tool hooks are the turn's. */
+  private async runAsSubagent(prompt: string, cwd: string, mode: AgentMode, owner: string | undefined, delivered: boolean, scope: hooks.HookScope | null):
+    Promise<{ response?: string; aborted?: boolean } | null> {
+    this.aborted = false
+    this.toolCtl = new AbortController()
+    this.finalDone = null
+    this.hookContext = ''
+    this.hookScope = scope ? { ...scope, signal: this.toolCtl.signal } : null
+    await this.runTask(prompt, cwd, [], mode, [], owner, { delivered })
+    return this.finalDone as { response?: string; aborted?: boolean } | null
   }
 
   /**
@@ -802,6 +985,11 @@ export class AgentRuntime extends EventEmitter {
   }
 }
 
+/** The LLM settings with the chat's own thinking setting, when it has one. */
+function withThinking(llm: LLMConfig, thinking: RunOptions['thinking']): LLMConfig {
+  return thinking ? { ...llm, thinking } : llm
+}
+
 /** Use the native tool API for this model? (config llm.toolMode, default auto) */
 async function wantsNativeTools(llm: LLMConfig): Promise<boolean> {
   const mode = llm.toolMode ?? 'auto'
@@ -837,7 +1025,7 @@ function resultText(tc: ToolCall, result: ToolResult, native: boolean): string {
 function toolCallReason(tc: ToolCall): string {
   const a = tc.arguments
   switch (tc.tool) {
-    case 'run_shell':     return `Shell: ${String(a.command || '')}`
+    case 'run_shell':     return `${a.background === true || a.background === 'true' ? 'Shell, in the background' : 'Shell'}: ${String(a.command || '')}`
     case 'read_file':     return `Read file: ${String(a.path || '')}`
     case 'write_file':    return `Write file: ${String(a.path || '')}`
     case 'append_file':   return `Append to file: ${String(a.path || '')}`
@@ -950,3 +1138,23 @@ export interface DiffPreview {
 
 /** An edit the card took only partly: its hunks, the file they were shown for, and the rejected ones. */
 interface PartialWrite { shown: string; hunks: Hunk[]; rejected: number[] }
+
+/** What makes a runtime a subagent. */
+export interface SubRun {
+  def: SubagentDef
+  /** The model it runs on. */
+  llm: LLMConfig
+  /** Model replies it gets before it has to stop. */
+  maxSteps: number
+}
+
+/**
+ * A step of a running subagent, sent by the runtime that started it ('subagent').
+ * `parent` is the task call it belongs to.
+ */
+export type SubagentEvent = { parent: ToolCall; agent: string } & (
+  | { kind: 'tool_call'; toolCall: ToolCall }
+  | { kind: 'tool_output'; toolCall: ToolCall; chunk: string }
+  | { kind: 'tool_result'; toolCall: ToolCall; result: ToolResult }
+  | { kind: 'notice'; text: string }
+)

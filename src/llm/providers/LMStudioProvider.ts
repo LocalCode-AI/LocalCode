@@ -1,5 +1,6 @@
 import { Message, LLMConfig, StreamResult, ToolSchema, NativeToolCall } from '../../shared/types'
 import { streamGuard, StreamStalledError, STREAM_IDLE_MS } from '../streamGuard'
+import { ordered, type ThinkingSupport, type ThinkingValue } from '../thinking'
 
 const DEFAULT_BASE_URL = 'http://localhost:1234/v1'
 
@@ -63,10 +64,12 @@ export class LMStudioProvider {
     tools?: ToolSchema[],
     /** Native tool calls as they are written, rendered as {"tool": …} text. */
     onToolDelta?: (text: string) => void,
+    /** More request fields (thinking on or off), from LLMRouter. */
+    extra?: Record<string, unknown>,
   ): Promise<StreamResult> {
     const guard = streamGuard(signal)
     try {
-      return await this.streamInner(messages, config, onToken, guard, tools, onToolDelta)
+      return await this.streamInner(messages, config, onToken, guard, tools, onToolDelta, extra)
     } catch (err) {
       if (guard.stalled) throw new StreamStalledError(STREAM_IDLE_MS / 1000)
       throw err
@@ -82,6 +85,7 @@ export class LMStudioProvider {
     guard: ReturnType<typeof streamGuard>,
     tools?: ToolSchema[],
     onToolDelta?: (text: string) => void,
+    extra?: Record<string, unknown>,
   ): Promise<StreamResult> {
     const baseURL = (config.baseURL || this.defaultBaseURL).replace(/\/$/, '')
     let fullResponse = ''
@@ -118,6 +122,7 @@ export class LMStudioProvider {
               tool_choice: 'auto',
             }
           : {}),
+        ...extra,
       }),
     })
 
@@ -215,6 +220,31 @@ export class LMStudioProvider {
   async supportsTools(model: string, baseURL?: string): Promise<boolean> {
     const info = await this.modelInfo(model, baseURL)
     return !!info?.capabilities?.includes('tool_use')
+  }
+
+  /**
+   * What LM Studio (0.4.8 and later) says the model understands, from /api/v1/models:
+   * `capabilities.reasoning.allowed_options` ("off", "on", "low", "medium", "high").
+   * The same version takes `reasoning_effort` in /v1/chat/completions, "none" for off.
+   * Null when the model has no such options. Throws when the server does not answer.
+   */
+  async thinkingSupport(model: string, baseURL?: string): Promise<ThinkingSupport | null> {
+    const root = (baseURL || DEFAULT_BASE_URL).replace(/\/$/, '').replace(/\/v1$/, '')
+    const res = await fetch(`${root}/api/v1/models`, { signal: AbortSignal.timeout(3000) })
+    // An older LM Studio without this API: it would not understand the field either.
+    if (!res.ok) return null
+    const json = (await res.json()) as { models?: Array<Record<string, any>> }
+    const entry = (json.models ?? []).find((m) =>
+      m?.key === model || (Array.isArray(m?.loaded_instances) && m.loaded_instances.some((i: any) => i?.id === model)))
+    const allowed = entry?.capabilities?.reasoning?.allowed_options
+    if (!Array.isArray(allowed)) return null
+    const options = ordered(allowed.filter((o): o is ThinkingValue => ['on', 'off', 'low', 'medium', 'high'].includes(o)))
+    if (!options.length) return null
+    return {
+      options,
+      // A model that only knows on and off reads any effort but "none" as on.
+      params: (v) => ({ reasoning_effort: v === 'off' ? 'none' : v === 'on' ? 'high' : v }),
+    }
   }
 
   private async modelInfo(model: string, baseURL?: string): Promise<{

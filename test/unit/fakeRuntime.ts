@@ -10,8 +10,10 @@ import type { RunOptions } from '../../src/agent/AgentRuntime'
  *   real runtime, a confirm() that arrives before the run reaches the wait is
  *   lost. A denied confirm or an abort ends the run with an aborted `done`.
  * - 'hang' is a long tool: it ignores abort() and only release() continues it.
+ * - 'deliver' is the start of the next step: steer messages injected so far
+ *   reach the model ('injection' each), as at the top of the real loop.
  */
-export type Step = [event: string, payload?: unknown, ...extra: unknown[]] | ['wait'] | ['hang']
+export type Step = [event: string, payload?: unknown, ...extra: unknown[]] | ['wait'] | ['hang'] | ['deliver']
 
 export interface FakeScript {
   steps: Step[]
@@ -19,7 +21,7 @@ export interface FakeScript {
   done?: Record<string, unknown>
 }
 
-export interface RunCall { instruction: string; cwd: string; attachments: Attachment[]; mode: ChatMode; history: Message[]; owner?: string; delivered: boolean }
+export interface RunCall { instruction: string; cwd: string; attachments: Attachment[]; mode: ChatMode; history: Message[]; owner?: string; delivered: boolean; thinking?: RunOptions['thinking'] }
 
 export class FakeRuntime extends EventEmitter implements RuntimeLike {
   readonly runs: RunCall[] = []
@@ -28,6 +30,8 @@ export class FakeRuntime extends EventEmitter implements RuntimeLike {
   /** Each confirm's rejected hunks (undefined: none), in order. */
   readonly rejects: Array<number[] | undefined> = []
   readonly injected: string[] = []
+  /** Injected and not delivered yet. */
+  private pendingInjections: string[] = []
   aborts = 0
   private aborted = false
   private denied = false
@@ -41,7 +45,7 @@ export class FakeRuntime extends EventEmitter implements RuntimeLike {
 
   async run(instruction: string, cwd: string, attachments: Attachment[], mode: ChatMode, history: Message[], owner?: string, opts: RunOptions = {}): Promise<void> {
     // Copy the history: the session keeps appending to its own array.
-    this.runs.push({ instruction, cwd, attachments, mode, history: [...history], owner, delivered: opts.delivered === true })
+    this.runs.push({ instruction, cwd, attachments, mode, history: [...history], owner, delivered: opts.delivered === true, ...(opts.thinking ? { thinking: opts.thinking } : {}) })
     let text = ''
     for (const step of this.script.steps) {
       if (step[0] === 'wait' || step[0] === 'hang') {
@@ -54,6 +58,10 @@ export class FakeRuntime extends EventEmitter implements RuntimeLike {
           this.emit('done', { response: '', aborted: true })
           return
         }
+        continue
+      }
+      if (step[0] === 'deliver') {
+        for (const message of this.pendingInjections.splice(0)) this.emit('injection', { message })
         continue
       }
       const [event, payload, ...extra] = step
@@ -85,6 +93,11 @@ export class FakeRuntime extends EventEmitter implements RuntimeLike {
 
   inject(message: string): void {
     this.injected.push(message)
+    this.pendingInjections.push(message)
+  }
+
+  undelivered(): string[] {
+    return this.pendingInjections.splice(0)
   }
 
   private continue(): void {

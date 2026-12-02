@@ -254,6 +254,9 @@ export class AgentChat {
 
   get isFollowing(): boolean { return this.following !== null }
 
+  /** Whether a turn runs in it right now (the agent works, or waits for an answer). */
+  get busy(): boolean { return this.running }
+
   /**
    * An imported chat nobody wrote in from the app yet shows what its terminal session adds, as it
    * comes. `start` begins following (with what to do with new updates and when it ends by itself)
@@ -309,7 +312,14 @@ export class AgentChat {
 
   /** Sends what the client saw before, for session/load. */
   replay(): void {
-    for (const u of this.updates) this.host.update(this.id, u)
+    // Each message carries its number, as a LocalCode chat's do: two in a row (the first one's turn
+    // never got an answer) stay two in the client instead of running together.
+    let n = 0
+    for (const u of this.updates) {
+      if (u.sessionUpdate !== 'user_message_chunk' || (u as any)._meta?.localcode?.steer) { this.host.update(this.id, u); continue }
+      const meta = (u as any)._meta ?? {}
+      this.host.update(this.id, { ...u, _meta: { ...meta, localcode: { ...(meta.localcode ?? {}), turn: n++ } } } as Update)
+    }
   }
 
   /** Starts the agent now, so the first prompt does not wait for it; a failure shows in the chat. */
@@ -325,7 +335,8 @@ export class AgentChat {
     return this.queue(async () => {
       const text = textOf(blocks)
       if (this.title === 'New chat' && text.trim()) this.title = titleFrom(text) || this.title
-      this.record({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text } })
+      // A message of its own: never merged into the one before it (a turn that ended without an answer).
+      this.record({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text } }, false)
       this.appTurns++
       this.touch()
       if (this.cancels !== cancels) return 'cancelled'
@@ -333,8 +344,11 @@ export class AgentChat {
     })
   }
 
-  /** Another agent's message: shown in the chat as its turn, and its answer goes back. */
-  private deliver(text: string, from: string, hops: number): Promise<string> {
+  /**
+   * Another agent's message: shown in the chat as its turn, and its answer goes back. Also a
+   * coordinator's message to its thread (src/agent/threads.ts): its cards never offer "always".
+   */
+  deliver(text: string, from: string, hops: number): Promise<string> {
     if (this.disposed) return Promise.reject(new Error(`${this.hubName} stopped.`))
     this.unfollow()
     return this.queue(async () => {
@@ -343,7 +357,7 @@ export class AgentChat {
       this.delivered = { hops, answer: '' }
       this.host.turn(this.id, 'start')
       const shown: Update = { sessionUpdate: 'user_message_chunk', content: { type: 'text', text }, _meta: { localcode: { from } } }
-      this.record(shown)
+      this.record(shown, false)
       this.host.update(this.id, shown)
       this.touch()
       try {

@@ -2,6 +2,7 @@ import React from 'react'
 import { Box, Text } from 'ink'
 import { theme } from '../shared/theme'
 import { Fieldset } from './Fieldset'
+import { splitMarked } from '../hooks/searchCommand'
 
 interface InfoPopupProps {
   title: string
@@ -29,6 +30,76 @@ function renderLine(line: string, i: number, termCols: number): React.ReactEleme
   if (/^@@/.test(line)) return <Text key={i} color={theme.primary} wrap="truncate-end">{line.slice(0, maxW)}</Text>
   if (/^\+/.test(line)) return <Text key={i} color={theme.diffAddFg} wrap="truncate-end">{line.slice(0, maxW)}</Text>
   if (/^-/.test(line)) return <Text key={i} color={theme.diffDelFg} wrap="truncate-end">{line.slice(0, maxW)}</Text>
+
+  // /context: the bar, each part in its own texture, the free rest a ghost line.
+  const bar = /^ {2}([█▓▒░▆▃]*)(─*)(?: {2}(\d+)%)?$/.exec(line)
+  if (bar && (bar[1] || bar[2])) {
+    const share = bar[3] ? Number(bar[3]) : 0
+    const fill = share >= 95 ? theme.error : share >= 80 ? theme.warn : theme.primary
+    return (
+      <Text key={i} wrap="truncate-end">
+        {'  '}
+        <Text color={fill}>{bar[1]}</Text>
+        <Text color={theme.textGhost}>{bar[2]}</Text>
+        {bar[3] ? <Text color={theme.textFaint}>  {bar[3]}%</Text> : null}
+      </Text>
+    )
+  }
+  // /usage: a row hanging off the thread, "├─ Wed 2 Dec  ━━━━━━──────  3.1k  82k in": the
+  // value drawn as a heavy line along a ghost of the thread, the number bright, the rest quiet.
+  const row = /^ {2}([├└]─) (.+? +)(━*─*) {2}( *\S+(?: \S+)?)((?: {2}.*)?)$/.exec(line)
+  if (row && row[3]) {
+    const fill = /^━*/.exec(row[3])![0]
+    return (
+      <Text key={i} wrap="truncate-end">
+        <Text color={theme.thread}>{`  ${row[1]} `}</Text>
+        <Text color={theme.textDim}>{row[2]}</Text>
+        <Text color={theme.primary}>{fill}</Text>
+        <Text color={theme.textGhost}>{row[3].slice(fill.length)}</Text>
+        <Text color={theme.textBright}>{`  ${row[4]}`}</Text>
+        <Text color={theme.textFaint}>{row[5]}</Text>
+      </Text>
+    )
+  }
+  // /context: a part hanging off the thread, "├─ ▓ Project rules ····· 1.2k  LOCALCODE.md".
+  const part = /^ {2}([├└]─) (\S) (.+?) (·+) +(\S+)((?: {2}.*)?)$/.exec(line)
+  if (part) {
+    return (
+      <Text key={i} wrap="truncate-end">
+        <Text color={theme.thread}>{`  ${part[1]} `}</Text>
+        <Text color={part[2] === '─' ? theme.textGhost : theme.primary}>{part[2]} </Text>
+        <Text color={theme.textDim}>{part[3]} </Text>
+        <Text color={theme.textGhost}>{part[4]}</Text>
+        <Text color={theme.textBright}>{line.slice(line.indexOf(part[4]) + part[4].length, line.length - part[6].length)}</Text>
+        <Text color={theme.textFaint}>{part[6]}</Text>
+      </Text>
+    )
+  }
+
+  // /search: a chat as a knot with its title and place, the found place hanging under it on the
+  // thread, the words lit up the way ctrl+f lights them up.
+  const chat = /^ {2}■ (.+?)(?: {2}(.*))?$/.exec(line)
+  if (chat) {
+    return (
+      <Text key={i} wrap="truncate-end">
+        <Text color={theme.primary}>{'  ■ '}</Text>
+        <Text color={theme.textBright}>{chat[1]}</Text>
+        {chat[2] ? <Text color={theme.textFaint}>{`  ${chat[2]}`}</Text> : null}
+      </Text>
+    )
+  }
+  const found = /^ {2}│(?: (\S+ *)(.*))?$/.exec(line)
+  if (found) {
+    return (
+      <Text key={i} wrap="truncate-end">
+        <Text color={theme.thread}>{'  │ '}</Text>
+        {found[1] ? <Text color={theme.textFaint}>{found[1]}</Text> : null}
+        {splitMarked(found[2] ?? '').map((part, j) => part.hit
+          ? <Text key={j} color={theme.primaryBright} bold>{part.text}</Text>
+          : <Text key={j} color={theme.textMuted}>{part.text}</Text>)}
+      </Text>
+    )
+  }
 
   if (/^\*\*.+\*\*$/.test(line.trim())) {
     return <Text key={i} color={theme.textBright} bold wrap="truncate-end">{line.replace(/\*\*/g, '')}</Text>

@@ -87,6 +87,11 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     description: "Read another agent's last answer.",
     parameters: obj({ id: str('Agent id from agents_list') }, ['id']),
   },
+  {
+    name: 'shell_output',
+    description: 'Read what a background command (run_shell with background) printed since the last read, and whether it still runs.',
+    parameters: obj({ id: str('Its id, e.g. "bg1"') }, ['id']),
+  },
   // Changes only the chat's to-do list, so it never asks. Not in plan mode or a chat.
   {
     name: 'todo_write',
@@ -106,8 +111,16 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   // ── write / act ──
   {
     name: 'run_shell',
-    description: 'Run a shell command in the project directory.',
-    parameters: obj({ command: str('The command') }, ['command']),
+    description: 'Run a shell command in the project directory. Set background to true for a command that keeps running (a dev server, a watcher): it starts, returns an id at once and goes on running; read it with shell_output, end it with shell_stop.',
+    parameters: obj({
+      command: str('The command'),
+      background: bool('Start it in the background and return at once (at most 5 run at the same time)'),
+    }, ['command']),
+  },
+  {
+    name: 'shell_stop',
+    description: 'Stop a background command started with run_shell and its child processes.',
+    parameters: obj({ id: str('Its id, e.g. "bg1"') }, ['id']),
   },
   {
     name: 'write_file',

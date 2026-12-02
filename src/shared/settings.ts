@@ -6,6 +6,11 @@ import { AppConfig } from './types'
 import type { ConfigManager } from '../config/ConfigManager'
 import { DEFAULT_URLS, providerLabel } from '../llm/providerInfo'
 import { parseHooks } from '../hooks-runtime/parse'
+import { statusLineConfig, withStatusLine } from './statusLine'
+import { THINKING_SETTINGS, chatThinking, isThinkingSetting } from '../llm/thinking'
+import { applyThemeSetting, currentTheme, themeNames } from './themes'
+import { VOICE_LANGUAGES, voiceAddressProblem, voiceOf } from '../voice/transcribe'
+import { readMemory } from '../agent/globalMemory'
 
 export type SettingKind = 'toggle' | 'choice' | 'number' | 'text' | 'action'
 
@@ -42,9 +47,16 @@ export const prefs = (cfg: AppConfig) => ({
   hub: cfg.hub?.enabled !== false,
   bell: cfg.ui?.bell !== false,
   autoCompact: cfg.context?.autoCompact !== false,
+  vimMode: cfg.ui?.vimMode === true,
 })
 
 const onOff = (v: boolean) => (v ? 'on' : 'off')
+
+/** Threads that run at once (src/agent/threads.ts): 1 unless set, 1 to 8. */
+const threadsParallel = (c: AppConfig) => {
+  const n = Number(c.threads?.parallel)
+  return Number.isInteger(n) && n >= 1 ? Math.min(n, 8) : 1
+}
 
 const DEFAULT_URL = DEFAULT_URLS
 
@@ -123,6 +135,17 @@ export const SETTINGS: SettingDef[] = [
     raw: (c) => c.llm.toolMode ?? 'auto',
     set: (cm, v) => cm.setLLM({ toolMode: String(v) as 'auto' | 'native' | 'text' }),
   },
+  {
+    id: 'thinking',
+    group: 'Model and server',
+    label: 'thinking',
+    hint: 'Default for new chats, for models that can think. auto leaves it to the server. ctrl+t or /think per chat',
+    kind: 'choice',
+    choices: THINKING_SETTINGS,
+    show: (c) => chatThinking(undefined, c.llm.thinking),
+    raw: (c) => chatThinking(undefined, c.llm.thinking),
+    set: (cm, v) => cm.setLLM({ thinking: isThinkingSetting(v) ? v : 'auto' }),
+  },
 
   // ── Agent ──────────────────────────────────────────────────────────────────
   {
@@ -154,6 +177,19 @@ export const SETTINGS: SettingDef[] = [
     on: (c) => prefs(c).autoCompact,
     show: (c) => onOff(prefs(c).autoCompact),
     set: (cm, v) => cm.set({ context: { ...cm.get().context, autoCompact: Boolean(v) } }),
+  },
+  {
+    id: 'threads.parallel',
+    group: 'Agent',
+    label: 'threads at once',
+    hint: 'LocalCode threads that run together; more needs a server that serves them in parallel (Ollama: OLLAMA_NUM_PARALLEL)',
+    kind: 'number',
+    step: 1,
+    min: 1,
+    max: 8,
+    show: (c) => String(threadsParallel(c)),
+    raw: (c) => threadsParallel(c),
+    set: (cm, v) => cm.set({ threads: { ...cm.get().threads, parallel: Math.round(Number(v)) } }),
   },
   // Dangerous commands (rm -rf, force push) always ask; there used to be a
   // setting to allow them that nothing read. A permission rule that writes the
@@ -189,6 +225,17 @@ export const SETTINGS: SettingDef[] = [
     kind: 'action',
     show: () => '/init',
   },
+  {
+    id: 'memory',
+    group: 'Agent',
+    label: 'memory',
+    hint: 'Your notes for every project, in ~/.localcode/LOCALCODE.md. Add one with /remember --global. Enter shows them',
+    kind: 'action',
+    show: () => {
+      const n = readMemory().notes.length
+      return n === 0 ? 'none' : `${n} note${n === 1 ? '' : 's'}`
+    },
+  },
 
   // ── Interface ──────────────────────────────────────────────────────────────
   {
@@ -220,6 +267,51 @@ export const SETTINGS: SettingDef[] = [
     on: (c) => prefs(c).bell,
     show: (c) => onOff(prefs(c).bell),
     set: (cm, v) => cm.set({ ui: { ...cm.get().ui, bell: Boolean(v) } }),
+  },
+  {
+    id: 'vimMode',
+    group: 'Interface',
+    label: 'vim mode',
+    hint: 'Vim keys in the prompt: esc for normal mode, i to type again. /vim switches it too',
+    kind: 'toggle',
+    on: (c) => prefs(c).vimMode,
+    show: (c) => onOff(prefs(c).vimMode),
+    set: (cm, v) => cm.set({ ui: { ...cm.get().ui, vimMode: Boolean(v) } }),
+  },
+  {
+    id: 'theme',
+    group: 'Interface',
+    label: 'theme',
+    hint: 'Colours for a dark or light terminal, high contrast, or yours from ~/.localcode/themes. /theme lists them',
+    kind: 'choice',
+    // Your theme files count too, so the list is read when it is asked for.
+    get choices() { return themeNames() },
+    show: () => currentTheme(),
+    raw: () => currentTheme(),
+    set: (cm, v) => {
+      const { name } = applyThemeSetting(String(v))
+      cm.set({ theme: name })
+    },
+  },
+  {
+    id: 'statusLine',
+    group: 'Interface',
+    label: 'status line',
+    hint: 'Model, branch, context and speed under the prompt, or the line your command prints',
+    kind: 'toggle',
+    on: (c) => statusLineConfig(c).enabled,
+    show: (c) => onOff(statusLineConfig(c).enabled),
+    set: (cm, v) => cm.set({ statusLine: withStatusLine(cm.get(), { enabled: Boolean(v) }) }),
+  },
+  {
+    id: 'statusLineCommand',
+    group: 'Interface',
+    label: 'status line command',
+    hint: 'Your command: it reads the session as JSON and its first line is shown. Empty: built in',
+    kind: 'text',
+    show: (c) => statusLineConfig(c).command ?? 'built in',
+    raw: (c) => statusLineConfig(c).command ?? '',
+    set: (cm, v) => cm.set({ statusLine: withStatusLine(cm.get(), { command: String(v) }) }),
   },
   {
     id: 'updateCheck',
@@ -264,6 +356,42 @@ export const SETTINGS: SettingDef[] = [
       const servers = c.mcpServers && typeof c.mcpServers === 'object' ? Object.keys(c.mcpServers).length : 0
       return servers === 0 ? 'none of yours' : `${servers} of yours`
     },
+  },
+  {
+    id: 'voice.url',
+    group: 'Integrations',
+    label: 'transcription server',
+    hint: 'Your Whisper server for dictation, OpenAI compatible (whisper.cpp, speaches, LocalAI). Empty: off',
+    kind: 'text',
+    show: (c) => voiceOf(c).address ?? 'off',
+    raw: (c) => voiceOf(c).address ?? '',
+    set: (cm, v) => {
+      const url = String(v).trim()
+      const problem = voiceAddressProblem(url)
+      if (problem) throw new Error(problem)
+      cm.set({ voice: { ...cm.get().voice, url: url || undefined } })
+    },
+  },
+  {
+    id: 'voice.model',
+    group: 'Integrations',
+    label: 'transcription model',
+    hint: 'The model name your server knows. Empty: whisper-1',
+    kind: 'text',
+    show: (c) => voiceOf(c).model,
+    raw: (c) => (typeof c.voice?.model === 'string' ? c.voice.model : ''),
+    set: (cm, v) => cm.set({ voice: { ...cm.get().voice, model: String(v).trim().slice(0, 200) || undefined } }),
+  },
+  {
+    id: 'voice.language',
+    group: 'Integrations',
+    label: 'dictation language',
+    hint: 'Auto lets the server tell which language it hears',
+    kind: 'choice',
+    choices: [...VOICE_LANGUAGES],
+    show: (c) => voiceOf(c).language,
+    raw: (c) => voiceOf(c).language,
+    set: (cm, v) => cm.set({ voice: { ...cm.get().voice, language: String(v) } }),
   },
 ]
 

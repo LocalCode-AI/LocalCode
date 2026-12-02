@@ -110,7 +110,8 @@ describe('system prompt', () => {
     expect(systemPrompt('plan', { native: true })).not.toContain('{"tool": "read_file"')
   })
 
-  it('finds LOCALCODE.md, with AGENTS.md as the fallback', () => {
+  // Changed on purpose: AGENTS.md (and CLAUDE.md) go along with LOCALCODE.md now, a copy only once.
+  it('finds LOCALCODE.md, and AGENTS.md after it', () => {
     const dir = mkdtempSync(join(tmpdir(), 'lc-'))
     expect(loadInstructions(dir).sources.filter((s) => !s.startsWith('~'))).toEqual([])
     writeFileSync(join(dir, 'AGENTS.md'), 'agents rules')
@@ -118,7 +119,7 @@ describe('system prompt', () => {
     writeFileSync(join(dir, 'LOCALCODE.md'), 'local rules')
     const i = loadInstructions(dir)
     expect(i.text).toContain('local rules')
-    expect(i.text).not.toContain('agents rules')
-    expect(i.sources).toContain('LOCALCODE.md')
+    expect(i.text.indexOf('local rules')).toBeLessThan(i.text.indexOf('agents rules'))
+    expect(i.sources.filter((s) => !s.startsWith('~'))).toEqual(['LOCALCODE.md', 'AGENTS.md'])
   })
 })

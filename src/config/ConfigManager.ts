@@ -8,6 +8,8 @@ import { localcodeHome } from '../shared/home'
 const CONFIG_DIR    = localcodeHome()
 const CONFIG_FILE   = path.join(CONFIG_DIR, 'config.json')
 const HISTORY_FILE  = path.join(CONFIG_DIR, 'history.json')
+/** A prompt longer than this (a pasted log) is not kept in the history. */
+const HISTORY_MAX_CHARS = 20_000
 const SESSIONS_DIR  = path.join(CONFIG_DIR, 'sessions')
 /** Automatic per-project saves; hidden from /session list. */
 const AUTOSAVE_PREFIX = 'autosave-'
@@ -119,13 +121,17 @@ export class ConfigManager {
   getHistory(): string[] {
     try {
       if (fs.existsSync(HISTORY_FILE)) {
-        return JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf-8'))
+        const list = JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf-8'))
+        // ↑ and ctrl+r read it: anything but a list of prompts is ignored.
+        return Array.isArray(list) ? list.filter((h): h is string => typeof h === 'string') : []
       }
     } catch {}
     return []
   }
 
+  /** Your prompts, newest first, in every folder (↑ and ctrl+r). At most 500, a huge paste is not kept. */
   addHistory(command: string): void {
+    if (command.length > HISTORY_MAX_CHARS) return
     try {
       const history = this.getHistory()
       const updated = [command, ...history.filter(h => h !== command)].slice(0, 500)

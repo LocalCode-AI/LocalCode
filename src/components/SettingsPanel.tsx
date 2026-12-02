@@ -115,7 +115,8 @@ export const SettingsPanel: React.FC<Props> = ({ width, maxRows, onAction, onCha
   const [, rerender] = useState(0)
 
   const store = (def: SettingDef, value: string | number | boolean) => {
-    def.set?.(cm, value)
+    // A value the setting refuses (an address that is no URL) leaves it as it was.
+    try { def.set?.(cm, value) } catch { return }
     rerender((n) => n + 1)
     onChanged(def.id)
   }

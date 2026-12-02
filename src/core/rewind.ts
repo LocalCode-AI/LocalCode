@@ -60,6 +60,9 @@ export function historyFromTranscript(transcript: ChatEvent[], limit: number): M
     if (e.kind === 'user') {
       flush()
       out.push({ role: 'user', content: e.from !== undefined ? fromAgent(e.from, e.text) : e.text })
+    } else if (e.kind === 'steer') {
+      flush()
+      out.push({ role: 'user', content: `[User message during task]: ${e.text}` })
     } else if (e.kind === 'text') {
       answer += e.delta
     }

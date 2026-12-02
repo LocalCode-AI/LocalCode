@@ -452,14 +452,14 @@ export function mcpCommand(args: string, cwd: string): { ok: boolean; lines: str
     const r = sub === 'restart' ? mcp.restart(cwd, name) : mcp.setEnabled(cwd, name, sub === 'on')
     if ('error' in r) return { ok: false, lines: [r.error] }
   } else if (sub) {
-    return { ok: false, lines: ['Usage: /mcp, /mcp on <name>, /mcp off <name> or /mcp restart <name>'] }
+    return { ok: false, lines: ['Usage: /mcp, /mcp on <name>, /mcp off <name>, /mcp restart <name>, /mcp add <template> or /mcp remove <name>'] }
   } else {
     mcp.ensure(cwd)
   }
   const servers = mcp.list(cwd)
   const { problems } = loadServers(cwd)
   const lines = ['**MCP servers**']
-  if (!servers.length) lines.push('  None yet. Add them under "mcpServers" in ~/.localcode/config.json or the project\'s .mcp.json.')
+  if (!servers.length) lines.push('  None yet. /mcp add browser adds a ready-made one; or add them under "mcpServers" in ~/.localcode/config.json or the project\'s .mcp.json.')
   const w = Math.max(10, ...servers.map((s) => s.name.length)) + 2
   const STATUS: Record<McpStatus, string> = {
     off: 'off', starting: 'starting', connected: 'connected', error: 'error', untrusted: 'not trusted', 'needs-approval': 'not allowed yet',
@@ -475,6 +475,6 @@ export function mcpCommand(args: string, cwd: string): { ok: boolean; lines: str
   const { left } = mcp.tools(cwd)
   if (left) lines.push('', `  ${left} tool${left === 1 ? ' is' : 's are'} not offered to the model (limit ${mcpPrefs().maxTools ?? DEFAULT_MAX_TOOLS}, "mcp.maxTools"). Turn servers off to choose.`)
   for (const p of problems) lines.push(`  ${p}`)
-  lines.push('', '  /mcp on <name>   /mcp off <name>   /mcp restart <name>')
+  lines.push('', '  /mcp on <name>   /mcp off <name>   /mcp restart <name>   /mcp add <template>   /mcp remove <name>')
   return { ok: true, lines }
 }

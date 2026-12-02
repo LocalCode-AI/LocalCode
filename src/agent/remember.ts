@@ -1,20 +1,21 @@
 // "/remember <text>" (and "# text" in the TUI): a note for every future task,
 // kept as a bullet point in the project's rules file. That is the LOCALCODE.md
 // in the project folder (or the AGENTS.md LocalCode reads when there is no
-// LOCALCODE.md); without either, a LOCALCODE.md is created. Nothing is ever
-// written outside the project folder.
+// LOCALCODE.md); without either, a LOCALCODE.md is created, also when there is
+// a CLAUDE.md: that one belongs to Claude Code. Nothing is ever written
+// outside the project folder.
 
 import { appendFileSync, existsSync, readFileSync, realpathSync, statSync, writeFileSync } from 'fs'
 import { basename, join, sep } from 'path'
 import { stripControl } from '../shared/utils'
-import { MAX_CHARS, projectInstructionsPath } from './projectInstructions'
+import { MAX_CHARS, rememberTargetPath } from './projectInstructions'
 
 /** Longest note kept: one line in a file every task sends to the model. */
 export const NOTE_MAX = 500
 
 export const REMEMBER_USAGE = 'Nothing to remember. Type /remember and the note, e.g. /remember use pnpm, not npm.'
 /** What a chat without a project folder answers. */
-export const REMEMBER_NO_FOLDER = 'A chat has no project folder to keep notes in. Open the project in Code and use /remember there.'
+export const REMEMBER_NO_FOLDER = 'A chat has no project folder to keep notes in. Open the project in Code and use /remember there, or /remember --global for a note for every project.'
 
 export type RememberResult =
   | { ok: true; file: string; created: boolean; note: string; cutOff: boolean }
@@ -42,8 +43,8 @@ export function remember(cwd: string, text: string): RememberResult {
   } catch {
     return { ok: false, error: 'The project folder cannot be found.' }
   }
-  // Only the two names LocalCode reads, and only in the folder itself.
-  const target = projectInstructionsPath(cwd) ?? join(cwd, 'LOCALCODE.md')
+  // Only LOCALCODE.md or AGENTS.md, and only in the folder itself.
+  const target = rememberTargetPath(cwd) ?? join(cwd, 'LOCALCODE.md')
   const name = basename(target)
   try {
     if (existsSync(target)) {

@@ -21,6 +21,8 @@ const KINDS: Record<string, AcpToolKind> = {
   search_files: 'search',
   web_search: 'search',
   run_shell: 'execute',
+  shell_output: 'read',
+  shell_stop: 'execute',
   run_tests: 'execute',
   lsp_check: 'execute',
   git_status: 'execute',
@@ -37,6 +39,13 @@ const KINDS: Record<string, AcpToolKind> = {
   agent_start: 'execute',
   http_request: 'fetch',
   todo_write: 'think',
+  // Starts a subagent: its own steps follow with _meta.localcode.parent.
+  task: 'think',
+  // A coordinator's threads (agent/threads.ts).
+  threads_start: 'think',
+  threads_status: 'read',
+  thread_result: 'read',
+  thread_send: 'other',
 }
 
 export function acpToolKind(tool: string): AcpToolKind {

@@ -476,3 +476,122 @@ export function describeWorktree(info: WorktreeInfo, st: WorktreeStatus): string
 export function startedNote(info: WorktreeInfo): string {
   return `Working on branch ${info.branch} in a separate folder. ${info.base} and your folder stay as they are until you merge.`
 }
+
+// ── fork ─────────────────────────────────────────────────────────────────────
+
+/**
+ * A worktree of its own for a forked chat: a new branch `localcode/<name>` from
+ * the commit `info`'s branch is on, with the same uncommitted changes (new
+ * files included, ignored ones not). The original worktree is only read: a
+ * throwaway index collects its state. The new branch merges into the same base.
+ * Returns the new worktree and the folder in it that matches `dir`.
+ */
+export async function forkWorktree(info: WorktreeInfo, dir: string, name = ''): Promise<{ info: WorktreeInfo; cwd: string }> {
+  exists(info)
+  const head = (await gitOk(['rev-parse', 'HEAD'], info.path, 'Could not read the branch')).trim()
+  const index = join(tmpdir(), `localcode-index-${process.pid}-${randomTag()}`)
+  let tree = ''
+  try {
+    const env = { GIT_INDEX_FILE: index }
+    await gitOk(['read-tree', 'HEAD'], info.path, 'Could not read the branch', env)
+    await gitOk(['add', '-A'], info.path, 'Could not collect the changes', env)
+    tree = (await gitOk(['write-tree'], info.path, 'Could not collect the changes', env)).trim()
+  } finally {
+    rmSync(index, { force: true })
+    rmSync(`${index}.lock`, { force: true })
+  }
+
+  const slug = slugify(name) || 'fork'
+  let branch = ''
+  for (let n = 1; n < 100 && !branch; n++) {
+    const candidate = `${BRANCH_PREFIX}${n === 1 ? slug : `${slug}-${n}`}`
+    if (!isBranchName(candidate)) break
+    const taken = await git(['rev-parse', '--verify', '--quiet', `refs/heads/${candidate}`], info.repo)
+    if (taken.code !== 0) branch = candidate
+  }
+  if (!branch) throw new WorktreeError('Could not find a free branch name.')
+
+  const id = `${slug.slice(0, 40)}-${randomTag()}`
+  const folder = join(worktreesRoot(), id)
+  const path = join(folder, basename(info.repo) || 'project')
+  mkdirSync(folder, { recursive: true })
+  const made: WorktreeInfo = { id, repo: info.repo, path, branch, base: info.base, baseCommit: info.baseCommit, createdAt: Date.now() }
+  const added = await git(['worktree', 'add', '-b', branch, path, head], info.repo)
+  if (added.code !== 0) {
+    removeOwnFolder(id)
+    await git(['worktree', 'prune'], info.repo)
+    throw gitError(added, 'Could not create the worktree')
+  }
+  try {
+    // The original's uncommitted state, as uncommitted changes here too.
+    const headTree = (await gitOk(['rev-parse', 'HEAD^{tree}'], path, 'Could not read the new branch')).trim()
+    if (tree && tree !== headTree) {
+      await gitOk(['read-tree', '-m', '-u', 'HEAD', tree], path, 'Could not copy the changes')
+      await gitOk(['reset', '--quiet'], path, 'Could not copy the changes')
+    }
+    const meta = join(folder, META)
+    const tmp = `${meta}.${process.pid}.tmp`
+    writeFileSync(tmp, JSON.stringify(made, null, 2), 'utf-8')
+    renameSync(tmp, meta)
+  } catch (e) {
+    await discardWorktree(made).catch(() => undefined)
+    throw e
+  }
+  const rel = isInside(dir, info.path) ? relative(info.path, resolve(dir)) : ''
+  return { info: made, cwd: rel ? join(path, rel) : path }
+}
+
+// ── a branch's changes file by file (the changes view, src/agent/chatChanges.ts) ──
+
+export interface BranchFile {
+  /** Relative to the worktree's top level, with forward slashes. */
+  path: string
+  status: 'added' | 'modified' | 'deleted'
+  /** Its content where the branch left its base; null when it did not exist there, 'unavailable' when git could not give it. */
+  before: Buffer | null | 'unavailable'
+}
+
+/** git's stdout as bytes (file content), or null when git failed. */
+function gitBytes(args: string[], cwd: string): Promise<Buffer | null> {
+  return new Promise((done) => {
+    execFile('git', args, {
+      cwd, windowsHide: true, maxBuffer: 64 * 1024 * 1024, timeout: GIT_TIMEOUT_MS, encoding: 'buffer',
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    }, (err, stdout) => done(err ? null : (stdout as Buffer)))
+  })
+}
+
+/**
+ * What the branch changed since it left its base, uncommitted and untracked
+ * files included (as the review counts them), each with its content at the
+ * base. Renames count as a removal and an addition. At most `max` files.
+ */
+export async function branchChanges(info: WorktreeInfo, max = 300): Promise<{ files: BranchFile[]; truncated: boolean }> {
+  if (!existsSync(info.path)) throw new WorktreeError('The worktree folder is gone.')
+  const index = join(tmpdir(), `localcode-index-${process.pid}-${randomTag()}`)
+  const env = { GIT_INDEX_FILE: index }
+  try {
+    await gitOk(['read-tree', 'HEAD'], info.path, 'Could not read the branch', env)
+    await gitOk(['add', '-A'], info.path, 'Could not collect the changes', env)
+    const mb = await git(['merge-base', `refs/heads/${info.base}`, 'HEAD'], info.path)
+    const from = mb.code === 0 && mb.stdout.trim() ? mb.stdout.trim() : info.baseCommit
+    const names = await gitOk(['diff', '--cached', '--name-status', '--no-renames', '-z', from], info.path, 'Could not compare', env)
+    const parts = names.split('\0')
+    const files: BranchFile[] = []
+    let truncated = false
+    for (let i = 0; i < parts.length - 1;) {
+      const code = parts[i++]
+      const path = parts[i++]
+      if (!code || !path) continue
+      if (files.length >= max) { truncated = true; break }
+      const status = code[0] === 'A' ? 'added' : code[0] === 'D' ? 'deleted' : 'modified'
+      // `from:path` names a blob in git's own store: the path is git's, never a file opened here.
+      const before = status === 'added' ? null : (await gitBytes(['cat-file', 'blob', `${from}:${path}`], info.path)) ?? 'unavailable'
+      files.push({ path, status, before })
+    }
+    return { files, truncated }
+  } finally {
+    rmSync(index, { force: true })
+    rmSync(`${index}.lock`, { force: true })
+  }
+}

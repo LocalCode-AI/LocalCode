@@ -19,13 +19,14 @@ interface Props {
   onCancel: () => void
 }
 
+// Getters: the theme can change while the app runs (/theme).
 const HINTS = [
-  { text: '↑↓', color: theme.textMuted },
-  { text: ' select   ', color: theme.textFaint },
-  { text: 'enter', color: theme.textMuted },
-  { text: ' use   ', color: theme.textFaint },
-  { text: 'esc', color: theme.textMuted },
-  { text: ' close', color: theme.textFaint },
+  { text: '↑↓', get color() { return theme.textMuted } },
+  { text: ' select   ', get color() { return theme.textFaint } },
+  { text: 'enter', get color() { return theme.textMuted } },
+  { text: ' use   ', get color() { return theme.textFaint } },
+  { text: 'esc', get color() { return theme.textMuted } },
+  { text: ' close', get color() { return theme.textFaint } },
 ]
 
 export const ModelPicker: React.FC<Props> = ({ width: widthProp, models, loading, currentModel, mode, onSelect, onCancel }) => {

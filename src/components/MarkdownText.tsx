@@ -2,16 +2,18 @@ import React from 'react'
 import { Box, Text } from 'ink'
 import { theme, ICON } from '../shared/theme'
 import { highlight, TokenKind } from '../shared/highlight'
+import { FindSegs, FindText } from './FindText'
 
+// Getters: the theme can change while the app runs (/theme).
 const SYNTAX_COLOR: Record<TokenKind, string> = {
-  plain: theme.synPlain,
-  keyword: theme.synKeyword,
-  string: theme.synString,
-  comment: theme.synComment,
-  number: theme.synNumber,
-  type: theme.synType,
-  func: theme.synFunc,
-  punct: theme.synPunct,
+  get plain() { return theme.synPlain },
+  get keyword() { return theme.synKeyword },
+  get string() { return theme.synString },
+  get comment() { return theme.synComment },
+  get number() { return theme.synNumber },
+  get type() { return theme.synType },
+  get func() { return theme.synFunc },
+  get punct() { return theme.synPunct },
 }
 
 function stripInlineMarkers(text: string): string {
@@ -40,15 +42,15 @@ const InlinePart: React.FC<{ text: string }> = ({ text }) => {
     parts.push({ t: rem.slice(0, next) }); rem = rem.slice(next)
   }
 
+  // ctrl+f lights up hits across the parts (FindText); without a search they are plain.
   return (
-    <>
-      {parts.map((p, i) => {
-        if (p.code)   return <Text key={i} color={theme.accent}>{p.t}</Text>
-        if (p.bold)   return <Text key={i} bold color={theme.textBright}>{p.t}</Text>
-        if (p.italic) return <Text key={i} color={theme.text} italic>{p.t}</Text>
-        return <Text key={i} color={theme.text}>{p.t}</Text>
-      })}
-    </>
+    <FindSegs
+      segs={parts.map((p) =>
+        p.code ? { text: p.t, color: theme.accent }
+        : p.bold ? { text: p.t, bold: true, color: theme.textBright }
+        : p.italic ? { text: p.t, color: theme.text, italic: true }
+        : { text: p.t, color: theme.text })}
+    />
   )
 }
 
@@ -79,11 +81,7 @@ export const MarkdownText: React.FC<{ content: string }> = ({ content }) => {
             <Text wrap="wrap">
               {line.length === 0
                 ? ' '
-                : line.map((t, j) => (
-                    <Text key={j} color={SYNTAX_COLOR[t.kind]} italic={t.kind === 'comment'}>
-                      {t.text}
-                    </Text>
-                  ))}
+                : <FindSegs segs={line.map((t) => ({ text: t.text, color: SYNTAX_COLOR[t.kind], italic: t.kind === 'comment' }))} />}
             </Text>
           </Box>
         ))}
@@ -134,11 +132,11 @@ export const MarkdownText: React.FC<{ content: string }> = ({ content }) => {
     } else {
       tableRowIdx = 0
       if (trimmed.startsWith('### ')) {
-        nodes.push(<Text key={i} bold color={theme.primaryLight} wrap="wrap">{stripInlineMarkers(trimmed.slice(4))}</Text>)
+        nodes.push(<Text key={i} bold color={theme.primaryLight} wrap="wrap"><FindText text={stripInlineMarkers(trimmed.slice(4))} /></Text>)
       } else if (trimmed.startsWith('## ')) {
-        nodes.push(<Text key={i} bold color={theme.primaryBright} wrap="wrap">{stripInlineMarkers(trimmed.slice(3))}</Text>)
+        nodes.push(<Text key={i} bold color={theme.primaryBright} wrap="wrap"><FindText text={stripInlineMarkers(trimmed.slice(3))} /></Text>)
       } else if (trimmed.startsWith('# ')) {
-        nodes.push(<Text key={i} bold color={theme.primary} wrap="wrap">{stripInlineMarkers(trimmed.slice(2))}</Text>)
+        nodes.push(<Text key={i} bold color={theme.primary} wrap="wrap"><FindText text={stripInlineMarkers(trimmed.slice(2))} /></Text>)
       } else if (/^[-*+] /.test(trimmed)) {
         nodes.push(
           <Box key={i}>

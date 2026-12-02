@@ -13,9 +13,11 @@ const appVersion = getAppVersion()
 const acpMode = args[0] === 'acp'
 // `localcode agents ...` is a plain command line tool: no TUI either.
 const agentsMode = args[0] === 'agents'
+// `localcode automations ...`: list, add, run and remove scheduled tasks; no TUI.
+const automationsMode = args[0] === 'automations'
 
 // ── Flags ──────────────────────────────────────────────────────────────────
-if (!acpMode && !agentsMode && (args.includes('--help') || args.includes('-h'))) {
+if (!acpMode && !agentsMode && !automationsMode && (args.includes('--help') || args.includes('-h'))) {
   process.stdout.write(`
 ${chalk.bold.blue('⚡ LocalCode')} ${chalk.gray(`v${appVersion}`)} ${chalk.gray('· AI coding agent for local models')}
 
@@ -28,6 +30,7 @@ ${chalk.bold('Usage:')}
   ${chalk.blue('localcode')} --model <m>            Override model
   ${chalk.blue('localcode')} acp                    Run as an ACP agent over stdio (desktop app, Zed)
   ${chalk.blue('localcode')} agents <cmd>           Talk to LocalCode sessions: list, send, read, wait, install-skill, start
+  ${chalk.blue('localcode')} automations <cmd>      Scheduled tasks: list, add, run, remove
   ${chalk.blue('localcode')} --help                 Show this help
 
 ${chalk.bold('Scripts and CI:')}
@@ -40,6 +43,8 @@ ${chalk.bold('Scripts and CI:')}
 
 ${chalk.bold('In the TUI:')}
   /remember <note>  or  # <note>   Add a note to the project rules (LOCALCODE.md)
+  /remember --global <note>        Add a note for every project (~/.localcode/LOCALCODE.md)
+  /search <words>                  Find words in every chat on this computer
   /compact                         Summarize the conversation (automatic from 85% context)
   /worktree                        A separate branch: review, merge, keep or discard it
 
@@ -56,7 +61,7 @@ ${chalk.bold('Config:')}  ~/.localcode/config.json
   process.exit(0)
 }
 
-if (!acpMode && !agentsMode && (args.includes('--version') || args.includes('-v'))) {
+if (!acpMode && !agentsMode && !automationsMode && (args.includes('--version') || args.includes('-v'))) {
   process.stdout.write(`${appVersion}\n`)
   process.exit(0)
 }
@@ -118,10 +123,41 @@ if (agentsMode) {
   await new Promise<never>(() => undefined)
 }
 
+// ── Automations CLI ────────────────────────────────────────────────────────
+if (automationsMode) {
+  // A run's chat and its model output go to stdout; console output of the agent to stderr.
+  const toStderr = (...parts: unknown[]) => { process.stderr.write(format(...parts) + '\n') }
+  console.log = toStderr
+  console.info = toStderr
+  console.debug = toStderr
+  console.warn = toStderr
+  const [{ runAutomationsCli }, { killAllChildren }] = await Promise.all([
+    import('../automations/cli'),
+    import('../agent/tools/shell'),
+  ])
+  const stop = new AbortController()
+  process.on('SIGINT', () => stop.abort())
+  process.on('SIGTERM', () => stop.abort())
+  let code = 1
+  try {
+    if (args[1] === 'run') {
+      // A run uses plugins like any chat; a broken one must not fail it.
+      const [{ loadPlugins }, { globalRegistry, globalCommandRegistry }] = await Promise.all([import('../plugins/loader.js'), import('../plugins/registry.js')])
+      await loadPlugins(globalRegistry, globalCommandRegistry).catch((err) => toStderr(`localcode: plugin load failed: ${err instanceof Error ? err.message : String(err)}`))
+    }
+    code = await runAutomationsCli(args.slice(1), { out: (s) => process.stdout.write(s), err: (s) => process.stderr.write(s) }, { cwd, signal: stop.signal })
+  } catch (err) {
+    toStderr(`localcode: ${err instanceof Error ? err.stack || err.message : String(err)}`)
+  }
+  killAllChildren()
+  process.stderr.write('', () => process.stdout.write('', () => process.exit(code)))
+  await new Promise<never>(() => undefined)
+}
+
 // ── Script mode ────────────────────────────────────────────────────────────
 // `localcode --json <task>`: no TUI. stdout carries the JSON and nothing else,
 // so console output goes to stderr, as in ACP mode.
-const scriptMode = !acpMode && !agentsMode && args.some((a) => a === '--json' || a === '--json-stream' || a === '--output-format')
+const scriptMode = !acpMode && !agentsMode && !automationsMode && args.some((a) => a === '--json' || a === '--json-stream' || a === '--output-format')
 if (scriptMode) {
   const toStderr = (...parts: unknown[]) => { process.stderr.write(format(...parts) + '\n') }
   console.log = toStderr
@@ -176,6 +212,7 @@ const { createFullscreen, createMouseInput, attachPointer } = await import('../s
 const { pointerClick, pointerMove, getPanes } = await import('../shared/mouse')
 const { setAnimations } = await import('../shared/anim')
 const { prefs } = await import('../shared/settings')
+const { applyThemeSetting } = await import('../shared/themes')
 const { App } = await import('../app')
 const { ConfigManager } = await import('../config/ConfigManager')
 const { discordPresence } = await import('../discord/DiscordPresence')
@@ -241,6 +278,8 @@ if (worktree) {
 // painted by shared/screen.ts. Piped output falls back to Ink's normal renderer.
 const settings = prefs(ConfigManager.getInstance().get())
 setAnimations(settings.animations)
+// The colours (/theme) before the first frame; a theme file that is gone or broken falls back to dark.
+applyThemeSetting(ConfigManager.getInstance().get().theme)
 const fullscreen = process.stdout.isTTY ? createFullscreen(process.stdout, { mouse: settings.mouse }) : null
 const mouse = fullscreen && process.stdin.isTTY ? createMouseInput(process.stdin) : null
 if (fullscreen && mouse) {

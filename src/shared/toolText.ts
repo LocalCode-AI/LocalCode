@@ -5,6 +5,12 @@ import { relative, isAbsolute } from 'path'
 
 const nice = (p: unknown, base?: string) => nicePath(p, base)
 
+/** A model-written text on one row: no line breaks or control characters, at most 80 characters. */
+const oneLineText = (v: unknown) => {
+  const t = String(v ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim()
+  return t.length > 80 ? `${t.slice(0, 79)}…` : t
+}
+
 /** A path as the user thinks of it: relative to the project (`base`, the TUI's cwd by default) when inside it. */
 export function nicePath(p: unknown, base: string = process.cwd()): string {
   const s = String(p ?? '')
@@ -18,7 +24,10 @@ export function nicePath(p: unknown, base: string = process.cwd()): string {
 export function describeTool(tool: string, a: Record<string, unknown>, base?: string): [string, string] {
   const nicePath = (p: unknown) => nice(p, base)
   switch (tool) {
-    case 'run_shell': return ['run', String(a.command ?? '')]
+    // A background command starts and keeps running (agent/tools/background.ts).
+    case 'run_shell': return [a.background === true || a.background === 'true' ? 'start' : 'run', String(a.command ?? '')]
+    case 'shell_output': return ['output', String(a.id ?? '')]
+    case 'shell_stop': return ['stop', String(a.id ?? '')]
     case 'read_file': return ['read', nicePath(a.path)]
     case 'write_file': return ['write', nicePath(a.path)]
     case 'append_file': return ['append', nicePath(a.path)]
@@ -46,6 +55,12 @@ export function describeTool(tool: string, a: Record<string, unknown>, base?: st
     case 'agent_permission': return [`${String(a.agent ?? 'agent')}:`, String(a.title ?? '')]
     case 'use_skill': return ['skill', String(a.name ?? '')]
     case 'todo_write': return ['todos', 'update the list']
+    case 'task': return ['agent', `${String(a.agent || 'explore')}: ${oneLineText(a.description || a.prompt)}`]
+    // A coordinator's threads (agent/threads.ts).
+    case 'threads_start': return ['threads', `propose ${Array.isArray(a.threads) ? a.threads.length : 0}`]
+    case 'threads_status': return ['threads', 'status']
+    case 'thread_result': return ['read', `thread ${String(a.thread ?? '')}`]
+    case 'thread_send': return ['send', `thread ${String(a.thread ?? '')}`]
     case 'web_fetch': return ['fetch', String(a.url ?? '')]
     case 'http_request': return [String(a.method || 'get').toLowerCase(), String(a.url ?? '')]
     case 'lsp_check': return ['check', nicePath(a.path || '.')]

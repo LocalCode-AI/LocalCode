@@ -4,14 +4,29 @@ import { exec } from "child_process";
 import { Box, Text, useApp, useInput, useStdout, measureElement, DOMElement } from "ink";
 import { Footer } from "./components/Footer";
 import { Working } from "./components/Working";
+import { QueuedMessages, queuedRows } from "./components/QueuedMessages";
+import { GoalLine, goalRows } from "./components/GoalLine";
+import { ThreadsLine, threadsRows } from "./components/ThreadsLine";
+import { VoiceLine, voiceRows } from "./components/VoiceLine";
+import { terminalVoice, type VoiceView } from "./hooks/voiceCommand";
+import { joinText } from "./voice/transcribe";
 import { DiffView } from "./components/DiffView";
 import { HunkList, hunkListRows } from "./components/HunkList";
 import { ConnectPopup } from "./components/ConnectPopup";
 import { ModelPicker } from "./components/ModelPicker";
 import { RewindPicker } from "./components/RewindPicker";
+import { BtwCard } from "./components/BtwCard";
+import { tuiSideContext, useBtw } from "./hooks/useBtw";
+import { modelAsker } from "./core/btw";
 import { FilePicker } from "./components/FilePicker";
 import { InfoPopup, INFO_FRAME_ROWS } from "./components/InfoPopup";
-import { CommandPicker } from "./components/CommandPicker";
+import { CommandPicker, PICKER_ROWS } from "./components/CommandPicker";
+import { FindBar } from "./components/FindBar";
+import { findKey, findMatches, findStart, hitRow, offsetFor, stepMatch, type FindAction, type FindMark, type FindState } from "./shared/transcriptFind";
+import { argCompletion, ARG_ITEMS_MAX, type ArgSources } from "./shared/argComplete";
+import { BUILTIN_THEMES, BUILTIN_HINT, themeFiles } from "./shared/themes";
+import { MCP_TEMPLATES } from "./mcp/templates";
+import { KNOWN_SERVERS } from "./lsp/installer";
 import { CommandPalette, PaletteItem } from "./components/CommandPalette";
 import { HelpOverlay } from "./components/HelpOverlay";
 import { Logo, Tip, LOGO_WIDTH, LOGO_HEIGHT } from "./components/Logo";
@@ -26,6 +41,7 @@ import { LLMRouter, providerLabel } from "./llm/LLMRouter";
 import { AgentMessage, ToolCall, Attachment } from "./shared/types";
 import { BUILTIN_COMMANDS } from "./shared/constants";
 import { enabledSkills, reservedCommands } from "./skills/skills";
+import { usableCommands } from "./skills/customCommands";
 import { checkForUpdate, UpdateInfo } from "./shared/updateChecker";
 import { getAppVersion } from "./shared/version";
 import { parseThinking, getSuggestion, getItemWindow, truncEnd, formatTokens, answerText } from "./shared/utils";
@@ -46,6 +62,14 @@ import { Presence } from "./hub/presence";
 import { loadInstructions } from "./agent/projectInstructions";
 import { ruleLabel } from "./security/permissionRules";
 import { isMcpTool, mcp } from "./mcp/manager";
+import { HistorySearch } from "./components/HistorySearch";
+import { StatusLine } from "./components/StatusLine";
+import { statusLineConfig } from "./shared/statusLine";
+import { vimKey, vimStart, VimState } from "./shared/vim";
+import { readClipboardImage, clipboardAttachment } from "./shared/clipboardImage";
+import { jobs } from "./agent/tools/background";
+import { chatThinking, thinkingChoices, THINKING_SETTINGS, type ThinkingSetting, type ThinkingSupport } from "./llm/thinking";
+import { cycleThinking, thinkingStatus } from "./hooks/thinkCommand";
 
 /** Trusting the folder does not cover an MCP server's tool: its card offers no "t". */
 const offersTrust = (c: { dangerous?: boolean; once?: boolean; toolCall: ToolCall }) => !c.dangerous && !c.once && !isMcpTool(c.toolCall.tool);
@@ -76,6 +100,8 @@ interface ConfirmRequest {
   rule?: string;
   /** A foreign agent's request: answered here, not by the running turn. */
   answer?: (allowed: boolean) => void;
+  /** A subagent's step asks (agent/subagents.ts): its name. */
+  subagent?: string;
 }
 interface AppProps {
   initialCommand?: string;
@@ -173,6 +199,29 @@ export const App: React.FC<AppProps> = ({
   const [filePicker, setFilePicker] = useState(false);
   const [fileList, setFileList] = useState<string[]>([]);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  /** ctrl+r: search your earlier prompts. */
+  const [historySearch, setHistorySearch] = useState(false);
+  /** ctrl+f (or /find): finding text in this chat; null while closed. The ref sees keys that come faster than renders. */
+  const [find, setFindState] = useState<FindState | null>(null);
+  const findRef = useRef<FindState | null>(find);
+  findRef.current = find;
+  const setFind = (v: FindState | null) => {
+    findRef.current = v;
+    setFindState(v);
+  };
+  /** The prompt the arrow keys last moved the / menu for: only then does enter take a candidate for an empty argument. */
+  const [pickerMovedFor, setPickerMovedFor] = useState<string | null>(null);
+  /** The models the server offers, for /model <tab>; asked when that is typed, once per model server. */
+  const [argModels, setArgModels] = useState<{ key: string; list: string[] }>({ key: "", list: [] });
+  /** Vim keys in the prompt (setting "vim mode"): normal or insert, and what u undoes. */
+  const [vim, setVimState] = useState<VimState>(vimStart);
+  const vimRef = useRef<VimState>(vim);
+  const setVim = (v: VimState) => {
+    vimRef.current = v;
+    setVimState(v);
+  };
+  /** Images pasted from the clipboard so far, for their names (clipboard-1.png …). */
+  const pastedImagesRef = useRef(0);
   /** /rewind (or esc esc): your messages, to go back to one. */
   const [rewindOpen, setRewindOpen] = useState(false);
   /** The last esc on an empty prompt, so a second one soon after opens /rewind. */
@@ -181,6 +230,11 @@ export const App: React.FC<AppProps> = ({
   const [mode, setMode] = useState<Mode>(() =>
     cm.get().debugMode ? "debug" : "build"
   );
+  /** This chat's thinking setting (undefined: the default in the settings), and what the model takes. */
+  const [thinkingOwn, setThinkingOwn] = useState<ThinkingSetting | undefined>(undefined);
+  const [thinkSupport, setThinkSupport] = useState<ThinkingSupport | null>(null);
+  const thinkingRef = useRef({ own: thinkingOwn, support: thinkSupport });
+  thinkingRef.current = { own: thinkingOwn, support: thinkSupport };
   const [pluginCmds, setPluginCmds] = useState<
     Array<{ cmd: string; description: string }>
   >([]);
@@ -204,6 +258,13 @@ export const App: React.FC<AppProps> = ({
   /** Tokens the last request used, and the model's context window. */
   const [contextTokens, setContextTokens] = useState(0);
   const [contextLimit, setContextLimit] = useState<number | null>(null);
+  // Commands the agent left running in the background (agent/tools/background.ts), for the footer and sidebar.
+  const [background, setBackground] = useState(() => jobs.runningCount());
+  useEffect(() => {
+    const changed = () => setBackground(jobs.runningCount());
+    jobs.on("changed", changed);
+    return () => { jobs.off("changed", changed); };
+  }, []);
   const [nativeTools, setNativeTools] = useState<boolean | null>(null);
   const [rules, setRules] = useState<string[]>([]);
   /** Output of the command or tool running right now. */
@@ -255,6 +316,15 @@ export const App: React.FC<AppProps> = ({
   const config = cm.get();
   /** The settings this mode runs with — plan/debug may use their own model. */
   const llm = LLMRouter.forMode(config.llm, mode);
+  const thinkingNow = chatThinking(thinkingOwn, config.llm.thinking);
+
+  // Whether this model can be told to think or not (and how): asked once per model.
+  useEffect(() => {
+    let live = true;
+    setThinkSupport(LLMRouter.knownThinkingSupport(llm) ?? null);
+    LLMRouter.thinkingSupport(llm).then((s) => { if (live) setThinkSupport(s); }, () => undefined);
+    return () => { live = false; };
+  }, [llm.provider, llm.baseURL, llm.model]);
 
   const totalTokens =
     messages
@@ -265,34 +335,80 @@ export const App: React.FC<AppProps> = ({
   // Reads the disk, so only while a "/" is being typed. Built-ins and plugin
   // commands win over a skill of the same name, so it is not offered.
   const slashOpen = inputValue.startsWith("/");
+  // Your own commands come first and win over a skill of the same name; one that
+  // takes arguments is inserted with a space, ready for them.
   const skillCmds = useMemo(() => {
     if (!slashOpen) return [];
     const reserved = reservedCommands();
-    return enabledSkills(cwd)
-      .filter((s) => !reserved.has(s.name))
-      .map((s) => ({ cmd: `/${s.name}`, description: s.description.slice(0, 80) }));
+    const own = usableCommands(cwd, reserved).commands;
+    const taken = new Set(own.map((c) => c.name));
+    return [
+      ...own.map((c) => ({
+        cmd: `/${c.name}${c.takesArguments ? " " : ""}`,
+        description: `${c.argumentHint ? `${c.argumentHint}  ` : ""}${c.description}`.slice(0, 80),
+      })),
+      ...enabledSkills(cwd)
+        .filter((s) => !reserved.has(s.name) && !taken.has(s.name))
+        .map((s) => ({ cmd: `/${s.name}`, description: s.description.slice(0, 80) })),
+    ];
   }, [slashOpen, cwd]);
   const allSlashCmds = [...BUILTIN_COMMANDS, ...skillCmds, ...pluginCmds];
-  const slashCmds =
+  const pickerAllowed =
     inputValue.startsWith("/") &&
     !inputValue.includes("\n") &&
     agentStatus === "idle" &&
     !connectPopup &&
     !modelPicker &&
     !filePicker &&
-    !paletteOpen
-      ? allSlashCmds
+    !paletteOpen;
+  // At an argument (/model <tab>, /theme li, /think <tab> …) the menu offers its values (shared/argComplete.ts).
+  const argSources: ArgSources = {
+    models: () => argModels.list,
+    themes: () => [
+      ...BUILTIN_THEMES.map((b) => ({ value: b, description: BUILTIN_HINT[b] })),
+      ...themeFiles().themes.map((t) => ({ value: t.name, description: `yours, from ${t.base}` })),
+    ],
+    thinking: () => (thinkSupport ? thinkingChoices(thinkSupport) : THINKING_SETTINGS),
+    sessions: () => cm.listSessions(),
+    mcpServers: () => mcp.list(cwd).map((x) => x.name),
+    mcpTemplates: () => MCP_TEMPLATES.map((t) => ({ value: t.id, description: t.description })),
+    jobs: () => jobs.list(undefined, true).filter((j) => j.state === "running").map((j) => ({ value: j.id, description: j.command.slice(0, 60) })),
+    lspServers: () => KNOWN_SERVERS,
+    custom: () => usableCommands(cwd, reservedCommands()).commands,
+  };
+  const argComp = pickerAllowed ? argCompletion(inputValue, argSources) : null;
+  const slashCmds = !pickerAllowed
+    ? []
+    : argComp
+      ? (() => {
+          // The values first, then the commands that go on from here (/model reset); the line as typed is left out.
+          const typed = inputValue.trim().toLowerCase();
+          const seen = new Set<string>();
+          return [
+            ...argComp.items,
+            ...allSlashCmds.filter((c) => c.cmd.toLowerCase().startsWith(inputValue.toLowerCase()) && c.cmd.trim().toLowerCase() !== typed),
+          ].filter((c) => {
+            const k = c.cmd.trim().toLowerCase();
+            if (seen.has(k)) return false;
+            seen.add(k);
+            return true;
+          }).slice(0, ARG_ITEMS_MAX);
+        })()
+      : allSlashCmds
           .filter((c) =>
             c.cmd.toLowerCase().startsWith(inputValue.toLowerCase()),
           )
-          .slice(0, 7)
-      : [];
+          .slice(0, 7);
   const showPicker = slashCmds.length > 0;
+  /** Enter takes the highlighted value only once part of it is typed or the arrows chose it; otherwise it sends the line as typed. */
+  const enterTakesPick = !argComp || argComp.word !== "" || pickerMovedFor === inputValue;
 
   const suggestion =
     !showPicker && !connectPopup && !modelPicker && agentStatus === "idle" && cursor === inputValue.length
       ? getSuggestion(inputValue, history)
       : "";
+  /** Your own command's argument-hint, faint after the cursor while its arguments are typed (tab does not take it). */
+  const argHint = !showPicker && !suggestion && cursor === inputValue.length ? argComp?.hint ?? "" : "";
   const isRunning = agentStatus === "thinking" || agentStatus === "running";
 
   // The terminal bell when a task is done or a permission question waits (setting "bell").
@@ -306,9 +422,20 @@ export const App: React.FC<AppProps> = ({
     if (!isRunning) setRules(loadInstructions(cwd).sources);
   }, [isRunning, cwd]);
 
+  // Vim keys (setting "vim mode", /vim): turned on, typing starts in insert mode.
+  const vimOn = prefs(config).vimMode;
+  useEffect(() => setVim(vimStart()), [vimOn]);
+
+  // /btw: a side question in a card over the prompt; the chat keeps none of it.
+  const btw = useBtw({
+    context: () => tuiSideContext(s.current.convHistory, s.current.messages, s.current.isRunning, toolMsgsRef.current),
+    asker: () => modelAsker(s.current.mode),
+  });
+
   // Exactly one mode owns the keyboard — see shared/keymap.ts.
   const uiMode = resolveUiMode({
-    popupOpen: connectPopup || modelPicker || filePicker || paletteOpen || settingsOpen || rewindOpen,
+    popupOpen: connectPopup || modelPicker || filePicker || paletteOpen || settingsOpen || rewindOpen || historySearch || !!btw.view,
+    findOpen: !!find,
     helpOpen,
     infoOpen: !!infoPopup,
     confirmOpen: !!confirm,
@@ -336,9 +463,12 @@ export const App: React.FC<AppProps> = ({
     setScrollOffset(0);
   }, [messages.length]);
 
-  // A cleared conversation uses no context.
+  // A cleared conversation uses no context, and has nothing to find.
   useEffect(() => {
-    if (messages.length === 0) setContextTokens(0);
+    if (messages.length === 0) {
+      setContextTokens(0);
+      if (findRef.current) setFind(null);
+    }
   }, [messages.length]);
 
   // Git branch for the project label — resolved once, never blocks first paint.
@@ -355,6 +485,18 @@ export const App: React.FC<AppProps> = ({
 
   // The model's context window — asked again whenever the model changes.
   const contextKey = `${llm.provider}|${llm.baseURL ?? ""}|${llm.model}`;
+  // /model <tab>: the server's models, asked when the argument is first typed.
+  const modelsKey = `${llm.provider}|${llm.baseURL ?? ""}`;
+  const wantsModels = /^\/(model|config model) /i.test(inputValue);
+  useEffect(() => {
+    if (!wantsModels || argModels.key === modelsKey) return;
+    let live = true;
+    LLMRouter.listModels(llm).then(
+      (list) => { if (live) setArgModels({ key: modelsKey, list }); },
+      () => { if (live) setArgModels({ key: modelsKey, list: [] }); },
+    );
+    return () => { live = false; };
+  }, [wantsModels, modelsKey]);
   useEffect(() => {
     let alive = true;
     setContextLimit(null);
@@ -424,7 +566,8 @@ export const App: React.FC<AppProps> = ({
   // Every change to the conversation is saved for --continue / /continue.
   useEffect(() => {
     if (messages.length === 0) return;
-    const t = setTimeout(() => cm.saveSession(cm.autosaveName(cwd), messages), 600);
+    // The goal (/goal) is saved with it, so a fresh session never takes an old one's goal.
+    const t = setTimeout(() => { cm.saveSession(cm.autosaveName(cwd), messages); persistGoal(); }, 600);
     return () => clearTimeout(t);
   }, [messages]);
 
@@ -475,6 +618,8 @@ export const App: React.FC<AppProps> = ({
     }
     setMessages(loaded);
     setConvHistory(conversationFrom(loaded));
+    // Its goal comes back too, paused.
+    loadGoal();
   }, [cwd]);
 
   /** Replace the prompt text, cursor at the end. */
@@ -482,6 +627,16 @@ export const App: React.FC<AppProps> = ({
     const next = { value, cursor: value.length };
     editorRef.current = next;
     setEditorState(next);
+  }, []);
+
+  // /voice: what it does shows above the prompt, and the text it hears joins the prompt (not sent).
+  const [voiceView, setVoiceView] = useState<VoiceView | null>(() => terminalVoice().view);
+  useEffect(() => {
+    const v = terminalVoice();
+    const text = (t: string) => setEditor(joinText(editorRef.current.value, t));
+    v.on("changed", setVoiceView);
+    v.on("text", text);
+    return () => { v.off("changed", setVoiceView); v.off("text", text); };
   }, []);
 
   const clearInput = useCallback(() => {
@@ -551,7 +706,12 @@ export const App: React.FC<AppProps> = ({
     setEditorState(next);
   };
 
-  const { handleSubmit, cancelDelivered, stopCompaction, rewindItems, rewindPreview, applyRewind } = useSlashCommands({
+  const {
+    handleSubmit, cancelDelivered, stopCompaction, rewindItems, rewindPreview, applyRewind,
+    queue, steer, resumeQueue, takeBackQueued, clearQueued,
+    goal, persistGoal, loadGoal,
+    threads,
+  } = useSlashCommands({
     cwd,
     setCwd,
     exit,
@@ -583,6 +743,7 @@ export const App: React.FC<AppProps> = ({
     setHelpOpen,
     copyText,
     setRewindOpen,
+    btw: { ask: btw.ask, reset: btw.reset },
     s,
     agentRef,
     taskQueueRef,
@@ -593,6 +754,11 @@ export const App: React.FC<AppProps> = ({
     toolMsgsRef,
     streamInThinkingRef,
     agentStartTimeRef,
+    thinking: {
+      get: () => thinkingRef.current.own,
+      support: () => thinkingRef.current.support,
+      set: setThinkingOwn,
+    },
   });
 
   useEffect(() => {
@@ -623,7 +789,8 @@ export const App: React.FC<AppProps> = ({
     let start = 0;
     for (let i = messages.length - 1; i >= 0; i--) {
       const m = messages[i];
-      if (m.type === "text" && m.content.startsWith("> ") && !m.content.startsWith("> [btw]")) {
+      // Your message (not a note like a steer) starts the turn.
+      if (m.type === "text" && m.content.startsWith("> ") && !m.content.startsWith("> [")) {
         start = i;
         break;
       }
@@ -652,6 +819,8 @@ export const App: React.FC<AppProps> = ({
       (m.type === "done" && parseThinking(m.content).thinking.trim()),
   );
   const contextShare = contextLimit && contextTokens ? contextTokens / contextLimit : null;
+  /** Speed of the last answer, for the status line. */
+  const lastSpeed = [...messages].reverse().find((m) => m.type === "done" && m.tokensPerSec)?.tokensPerSec ?? null;
 
   // ── Layout ────────────────────────────────────────────────────────────────
   // Start screen until the first message; after that the transcript fills the
@@ -667,6 +836,7 @@ export const App: React.FC<AppProps> = ({
     !filePicker &&
     !paletteOpen &&
     !settingsOpen &&
+    !historySearch &&
     !liveOutput;
   const splashPanelW = Math.max(24, Math.min(SPLASH_PANEL_WIDTH, termCols - 4));
   const showSidebar = !showSplash && termCols >= SIDEBAR_MIN_COLS;
@@ -678,10 +848,17 @@ export const App: React.FC<AppProps> = ({
   const editorW = Math.max(4, promptW - PROMPT_CHROME_COLS);
   const editorMaxRows = Math.max(2, Math.min(10, Math.floor(termRows / 4)));
   /** The prompt frame: top border, the text rows, bottom border (+ attachments). */
-  const promptRows =
-    2 + promptEditorRows(inputValue, editorW, editorMaxRows) + (attachments.length > 0 ? 1 : 0);
+  const promptRows = find
+    ? 3 /* the find bar in its place */
+    : 2 + promptEditorRows(inputValue, editorW, editorMaxRows) + (attachments.length > 0 ? 1 : 0);
+  /** The status line under the hints (setting "statusLine"); not on the start screen. */
+  const statusCfg = statusLineConfig(config);
   const chromeRows =
-    (updateInfo ? 1 : 0) + (showHeader ? 2 : 0) + 1 /* gap */ + promptRows + 1 /* footer */;
+    (updateInfo ? 1 : 0) + (showHeader ? 2 : 0) + 1 /* gap */ + promptRows + 1 /* footer */ + (statusCfg.enabled ? 1 : 0) +
+    (queuedRows(queue) > 0 ? queuedRows(queue) + 1 /* gap */ : 0) +
+    (!showSplash && goalRows(goal) > 0 ? goalRows(goal) + 1 /* gap */ : 0) +
+    (!showSplash && threadsRows(threads) > 0 ? threadsRows(threads) + 1 /* gap */ : 0) +
+    (voiceRows(voiceView) > 0 ? voiceRows(voiceView) + 1 /* gap */ : 0);
 
   // Approval dialog: never more than half the screen, so the transcript stays visible.
   const confirmDiffRows = cardHunks
@@ -781,7 +958,7 @@ export const App: React.FC<AppProps> = ({
   onWheelRef.current = (dir: number) => {
     if (infoPopup) {
       setInfoScroll((v) => Math.max(0, Math.min(infoMaxScroll, v + dir * 3)));
-    } else if (!helpOpen && !paletteOpen && !settingsOpen) {
+    } else if (!helpOpen && !paletteOpen && !settingsOpen && !historySearch) {
       if (dir < 0) scrollUp(3);
       else scrollDown(3);
     }
@@ -814,7 +991,9 @@ export const App: React.FC<AppProps> = ({
    * half-typed prefix; a command that takes an argument is inserted instead.
    */
   const submitPrompt = (value: string) => {
-    const sel = showPicker ? slashCmds[pickerIdx] : undefined;
+    // Enter on an empty prompt sends what a stop left waiting.
+    if (!value.trim() && resumeQueue()) return;
+    const sel = showPicker && enterTakesPick ? slashCmds[pickerIdx] : undefined;
     if (sel && sel.cmd.trim() !== value.trim()) {
       if (sel.cmd.endsWith(" ")) {
         setEditor(sel.cmd);
@@ -824,7 +1003,67 @@ export const App: React.FC<AppProps> = ({
       handleSubmit(sel.cmd.trim());
       return;
     }
+    // /find <text>: the find bar, opened on it.
+    if (/^\/find(\s|$)/i.test(value.trim())) {
+      clearInput();
+      openFind(value.trim().slice(5).trim());
+      return;
+    }
     handleSubmit(value);
+  };
+
+  // ── Find in this chat (ctrl+f, /find): shared/transcriptFind.ts ──────────
+  const findQuery = find?.query.value.trim() ?? "";
+  const findHits = useMemo(() => (findQuery ? findMatches(items, findQuery) : []), [findQuery, messages]);
+  /** What an entry lights up: the query, and whether it is the one jumped to. */
+  const findMark = (index: number): FindMark | undefined =>
+    findQuery && findHits.includes(index) ? { query: findQuery, current: !!find && find.at >= 0 && findHits[find.at] === index } : undefined;
+  /** Scrolls entry `index` into view, its first hit a third down the view. */
+  const showMatch = (index: number, query: string) => {
+    scrollTo(offsetFor(heights, index, viewRows, hitRow(items[index], query, Math.max(10, contentW - 3))));
+  };
+  const runFind = (act: FindAction) => {
+    const cur = findRef.current;
+    if (!cur) return;
+    switch (act.kind) {
+      case "close":
+        // The view stays where the search took it; esc in the prompt goes back down.
+        setFind(null);
+        return;
+      case "page":
+        if (act.dir < 0) scrollUp(SCROLL_PAGE);
+        else scrollDown(SCROLL_PAGE);
+        return;
+      case "none":
+        if (act.state) setFind(act.state);
+        return;
+      case "browse":
+        if (cur.at >= 0) {
+          setFind(act.state);
+          return;
+        }
+        runFind({ kind: "step", dir: -1, state: act.state });
+        return;
+      case "query":
+      case "step": {
+        const q = act.state.query.value.trim();
+        const hits = q ? findMatches(items, q) : [];
+        const at = act.kind === "query" ? hits.length - 1 : stepMatch(cur.at, hits.length, act.dir);
+        setFind({ ...act.state, at });
+        if (at >= 0) showMatch(hits[at], q);
+        return;
+      }
+    }
+  };
+  /** Opens the find bar (with a query from /find, which jumps to its newest hit at once). */
+  const openFind = (query = "") => {
+    if (items.length === 0) {
+      showFlash("nothing to find yet");
+      return;
+    }
+    const start = findStart(query);
+    setFind(start);
+    if (start.query.value.trim()) runFind({ kind: "query", state: { ...start, phase: "browse" } });
   };
 
   /** A command in the / menu was clicked: run it, or insert it if it takes an argument. */
@@ -860,6 +1099,14 @@ export const App: React.FC<AppProps> = ({
     }
   };
 
+  /** tab while the agent works: what is typed goes into the running turn (steer). */
+  const steerInput = () => {
+    const text = inputValue.trim();
+    if (!text) return;
+    if (steer(text)) clearInput();
+    else submitPrompt(text);
+  };
+
   /** Stop the running agent (ctrl+c, or a click on "ctrl+c stop"). */
   const abortRun = () => {
     // An automatic compaction before the turn stops too, and the prompt with it.
@@ -868,8 +1115,8 @@ export const App: React.FC<AppProps> = ({
     bellRef.current?.cancel();
     agentRef.current?.abort();
     agentRef.current = null;
+    // Your queued messages stay, paused (cancelDelivered): enter sends them, ctrl+c clears them.
     cancelDelivered();
-    taskQueueRef.current = [];
     if (tokenFlushRef.current) {
       clearTimeout(tokenFlushRef.current);
       tokenFlushRef.current = null;
@@ -884,8 +1131,30 @@ export const App: React.FC<AppProps> = ({
     return true;
   };
 
+  /** ctrl+v / alt+v: the image on the clipboard joins the attachments, as with /attach. */
+  const pasteImage = () => {
+    readClipboardImage().then((img) => {
+      if (!img.ok) {
+        addMsg({ type: "error", content: img.reason });
+        return;
+      }
+      const att = clipboardAttachment(img, ++pastedImagesRef.current);
+      setAttachments((prev) => [...prev, att]);
+      showFlash(`attached ${att.name}, ${Math.max(1, Math.round(img.data.length / 1024))} KB`);
+    });
+  };
+
   /** A hint under the prompt was clicked: do what its key does. */
   const onHint = (h: Hint) => {
+    if (find) {
+      if (h.keys === "esc") runFind({ kind: "close" });
+      else if (h.keys === "n") runFind({ kind: "step", dir: -1, state: find });
+      else if (h.keys === "N") runFind({ kind: "step", dir: 1, state: find });
+      else if (h.keys === "/") setFind({ ...find, phase: "typing" });
+      else if (h.keys === "enter") runFind(findKey(find, "", { return: true }));
+      else if (h.keys === "↑↓") runFind({ kind: "step", dir: -1, state: { ...find, phase: "browse" } });
+      return;
+    }
     switch (h.keys) {
       case "?":
         setHelpOpen(true);
@@ -903,7 +1172,8 @@ export const App: React.FC<AppProps> = ({
         abortRun();
         return;
       case "tab":
-        if (suggestion) setEditor(inputValue + suggestion);
+        if (isRunning) steerInput();
+        else if (suggestion) setEditor(inputValue + suggestion);
         else cycleMode(false);
         return;
       case "esc":
@@ -914,8 +1184,13 @@ export const App: React.FC<AppProps> = ({
         } else if (showPicker) clearInput();
         return;
       case "enter":
-        if (showPicker) submitPrompt(inputValue);
+        if (showPicker || (queue.paused && !inputValue.trim())) submitPrompt(inputValue);
         return;
+      case "↑": {
+        const text = inputValue === "" ? takeBackQueued() : null;
+        if (text !== null) setEditor(text);
+        return;
+      }
       default:
         if (h.keys.startsWith("/")) handleSubmit(h.keys);
     }
@@ -984,6 +1259,10 @@ export const App: React.FC<AppProps> = ({
     } else if (id === "rules") {
       setSettingsOpen(false);
       handleSubmit(rules.length ? "/rules" : "/init");
+    } else if (id === "memory") {
+      // Your notes for every project show in /rules, beside the project's.
+      setSettingsOpen(false);
+      handleSubmit("/rules");
     } else if (id === "hooks") {
       setSettingsOpen(false);
       handleSubmit("/hooks");
@@ -1011,6 +1290,8 @@ export const App: React.FC<AppProps> = ({
           setPaletteOpen(false);
           setSettingsOpen(false);
           setRewindOpen(false);
+          setHistorySearch(false);
+          btw.close();
           return;
         case "help":
           setHelpOpen(false);
@@ -1018,6 +1299,9 @@ export const App: React.FC<AppProps> = ({
         case "info":
           setInfoPopup(null);
           setInfoScroll(0);
+          return;
+        case "find":
+          setFind(null);
           return;
         default:
           if (confirm?.answer) {
@@ -1028,6 +1312,10 @@ export const App: React.FC<AppProps> = ({
             // stopped
           } else if (inputValue) {
             clearInput();
+          } else if (queue.items.length > 0) {
+            // What waits goes before the app does.
+            const n = clearQueued();
+            showFlash(`cleared ${n === 1 ? "1 queued message" : `${n} queued messages`}`);
           } else {
             exit();
           }
@@ -1093,12 +1381,18 @@ export const App: React.FC<AppProps> = ({
         return;
       }
 
+      case "find":
+        runFind(findKey(findRef.current ?? findStart(), ch, key));
+        return;
+
       case "picker":
         if (key.upArrow) {
+          setPickerMovedFor(inputValue);
           setPickerIdx((i) => Math.max(0, i - 1));
           return;
         }
         if (key.downArrow) {
+          setPickerMovedFor(inputValue);
           setPickerIdx((i) => Math.min(slashCmds.length - 1, i + 1));
           return;
         }
@@ -1143,6 +1437,38 @@ export const App: React.FC<AppProps> = ({
           setPaletteOpen(true);
           return;
         }
+        // Thinking on, off or a level for this chat; the next request uses it.
+        if (key.ctrl && ch === "t") {
+          const next = cycleThinking(thinkingNow, thinkSupport);
+          if (next) setThinkingOwn(next);
+          showFlash(next ? `thinking ${next}` : "this model can not be told to think or not");
+          return;
+        }
+        // Find text in this chat.
+        if (key.ctrl && ch === "f") {
+          openFind();
+          return;
+        }
+        // Your earlier prompts, from every chat.
+        if (key.ctrl && ch === "r") {
+          setHistorySearch(true);
+          return;
+        }
+        // An image on the clipboard becomes an attachment. alt+v too: many terminals paste text on ctrl+v themselves.
+        if ((key.ctrl || key.meta) && ch === "v") {
+          pasteImage();
+          return;
+        }
+        // Vim: esc leaves insert mode (or a half-typed dd / cw) instead of clearing the prompt.
+        if (key.escape && vimOn && (vimRef.current.mode === "insert" || vimRef.current.pending || inputValue !== "")) {
+          const r = vimKey(editorRef.current, vimRef.current, ch, key, Math.max(1, editorW - 1));
+          setVim(r.vim);
+          if (r.kind === "edit") {
+            editorRef.current = r.state;
+            setEditorState(r.state);
+          }
+          return;
+        }
         if (key.pageUp) {
           scrollUp(SCROLL_PAGE);
           return;
@@ -1166,7 +1492,12 @@ export const App: React.FC<AppProps> = ({
         }
         if (!isRunning && key.tab) {
           if (suggestion) setEditor(inputValue + suggestion);
-          else cycleMode(!!key.shift);
+          else if (!argHint) cycleMode(!!key.shift);
+          return;
+        }
+        // While the agent works, tab steers: the message goes into the running turn.
+        if (isRunning && key.tab && !key.shift) {
+          steerInput();
           return;
         }
         break; // the rest edits the prompt
@@ -1174,11 +1505,23 @@ export const App: React.FC<AppProps> = ({
     }
 
     // ── Prompt editing (chat and picker modes) ──
-    const result = editKey(editorRef.current, ch, key, Math.max(1, editorW - 1));
+    const wasNormal = vimOn && vimRef.current.mode === "normal";
+    const vimResult = vimOn ? vimKey(editorRef.current, vimRef.current, ch, key, Math.max(1, editorW - 1)) : null;
+    const result = vimResult ?? editKey(editorRef.current, ch, key, Math.max(1, editorW - 1));
+    if (vimResult && vimResult.vim !== vimRef.current) setVim(vimResult.vim);
     if (result.kind === "submit") {
       submitPrompt(editorRef.current.value);
+    } else if (result.kind === "edit" && wasNormal) {
+      // A vim command (dd, x …) edits the text as it is: no paste or @ detection.
+      if (result.state.value !== editorRef.current.value) setHistIndex(-1);
+      editorRef.current = result.state;
+      setEditorState(result.state);
     } else if (result.kind === "edit") {
       applyEdit(result.state);
+    } else if (result.kind === "edge" && result.dir < 0 && uiMode === "chat" && inputValue === "" && queue.items.length > 0) {
+      // ↑ on an empty prompt takes the last queued message back to edit (or clear) it.
+      const text = takeBackQueued();
+      if (text !== null) setEditor(text);
     } else if (result.kind === "edge" && uiMode === "chat" && !isRunning) {
       // ↑ on the first row / ↓ on the last row: prompt history.
       if (result.dir < 0) {
@@ -1199,10 +1542,14 @@ export const App: React.FC<AppProps> = ({
     uiMode,
     agentMode: mode,
     isRunning,
+    queued: queue.items.length,
+    queuePaused: queue.paused,
     hasSuggestion: !!suggestion,
+    findPhase: find?.phase,
     hasToolResults,
     hasReasoning,
     contextShare: contextShare ?? undefined,
+    background,
   });
 
   const projectLabel = basename(cwd) + (branch ? `:${branch}` : "");
@@ -1248,7 +1595,7 @@ export const App: React.FC<AppProps> = ({
   const renderPrompt = (width: number) => {
     const color = isRunning ? theme.textFaint : modeAccent;
     const placeholder = isRunning
-      ? "Add a message for the agent"
+      ? width >= 56 ? "Queue a message   tab steers this turn" : "Queue a message"
       : mode === "plan"
         ? "Describe what you want to plan"
         : width >= 60
@@ -1262,7 +1609,11 @@ export const App: React.FC<AppProps> = ({
       <Fieldset
         width={width}
         color={theme.border}
-        title={[{ text: modeColors[mode].label, color: modeAccent }]}
+        title={[
+          { text: modeColors[mode].label, color: modeAccent },
+          // Vim keys on: which vim mode the prompt is in.
+          ...(vimOn ? [{ text: `  ${vim.mode}`, color: vim.mode === "normal" ? theme.textMuted : theme.textFaint }] : []),
+        ]}
         right={[
           { text: modelText, color: theme.textMuted },
           { text: "  " + providerName.toLowerCase(), color: theme.textFaint },
@@ -1287,7 +1638,7 @@ export const App: React.FC<AppProps> = ({
               width={editorW}
               maxRows={editorMaxRows}
               placeholder={placeholder}
-              ghost={suggestion}
+              ghost={suggestion || argHint}
               focused={focused}
             />
           </Box>
@@ -1434,9 +1785,10 @@ export const App: React.FC<AppProps> = ({
           marginBottom={-Math.max(0, safeOffset - win.linesBelow)}
         >
           <HitClip.Provider value={viewportRef}>
-            {items.slice(win.start, win.end).map((it) => (
+            {items.slice(win.start, win.end).map((it, j) => (
               <HistoryItem
                 key={it.msg.id}
+                find={findMark(win.start + j)}
                 item={it}
                 model={llm.model}
                 mode={mode}
@@ -1488,7 +1840,7 @@ export const App: React.FC<AppProps> = ({
   // ── Start screen ───────────────────────────────────────────────────────────
   const renderSplash = () => {
     const pageRows = termRows - (updateInfo ? 1 : 0);
-    const pickerRows = showPicker ? slashCmds.length + 2 : 0;
+    const pickerRows = showPicker ? Math.min(slashCmds.length, PICKER_ROWS) + 2 : 0;
     const tipRows = 2;
     const free = pageRows - promptRows - pickerRows - 1 /* footer */;
     const bigLogo = termCols >= LOGO_WIDTH + 4 && free >= LOGO_HEIGHT + 2 + tipRows;
@@ -1517,6 +1869,7 @@ export const App: React.FC<AppProps> = ({
                 commands={slashCmds}
                 selectedIdx={pickerIdx}
                 width={splashPanelW}
+                title={argComp?.title}
                 onHover={setPickerIdx}
                 onPick={pickCommand}
               />
@@ -1603,6 +1956,8 @@ export const App: React.FC<AppProps> = ({
                   text: confirm.dangerous ? `${ICON.danger} dangerous` : "permission",
                   color: confirm.dangerous ? theme.error : theme.warn,
                 },
+                // Asked by a subagent of this turn, not the agent itself.
+                ...(confirm.subagent ? [{ text: ` from subagent ${confirm.subagent}`, color: theme.textMuted }] : []),
               ]}
               footer={[
                 { text: "y", color: theme.textBright },
@@ -1688,6 +2043,15 @@ export const App: React.FC<AppProps> = ({
             onCancel={() => setModelPicker(false)}
           />
         )}
+        {btw.view && (
+          <BtwCard
+            width={contentW}
+            maxRows={Math.min(16, Math.max(3, overlayRows - 6))}
+            view={btw.view}
+            onPage={btw.page}
+            onClose={btw.close}
+          />
+        )}
         {rewindOpen && (
           <RewindPicker
             width={contentW}
@@ -1712,22 +2076,86 @@ export const App: React.FC<AppProps> = ({
             onCancel={() => setFilePicker(false)}
           />
         )}
+        {historySearch && (
+          <HistorySearch
+            width={contentW}
+            maxRows={Math.min(14, overlayRows)}
+            history={history}
+            onPick={(text) => {
+              setHistorySearch(false);
+              setEditor(text);
+              setHistIndex(-1);
+            }}
+            onCancel={() => setHistorySearch(false)}
+          />
+        )}
         {showPicker && (
           <CommandPicker
             commands={slashCmds}
             selectedIdx={pickerIdx}
             width={contentW}
+            title={argComp?.title}
             onHover={setPickerIdx}
             onPick={pickCommand}
           />
         )}
 
+        {/* The threads this session coordinates (/threads): the plan, and where each one stands. */}
+        {!infoPopup && !helpOpen && !paletteOpen && !settingsOpen && !showSplash && threads && (
+          <Box marginTop={1} flexShrink={0}>
+            <ThreadsLine view={threads} width={contentW} />
+          </Box>
+        )}
+        {/* The chat's goal (/goal): what it works toward, where it stands, its budget. */}
+        {!infoPopup && !helpOpen && !paletteOpen && !settingsOpen && !showSplash && goal && (
+          <Box marginTop={1} flexShrink={0}>
+            <GoalLine goal={goal} width={contentW} />
+          </Box>
+        )}
+        {/* Dictation (/voice): recording or transcribing, and how to stop it. */}
+        {!infoPopup && !helpOpen && !paletteOpen && !settingsOpen && voiceView && (
+          <Box marginTop={1} flexShrink={0}>
+            <VoiceLine view={voiceView} width={contentW} />
+          </Box>
+        )}
+        {!infoPopup && !helpOpen && !paletteOpen && !settingsOpen && queuedRows(queue) > 0 && (
+          <Box marginTop={1} flexShrink={0}>
+            <QueuedMessages
+              queue={queue}
+              width={contentW}
+              onTakeBack={(i) => {
+                const text = takeBackQueued(i);
+                if (text !== null) setEditor(text);
+              }}
+            />
+          </Box>
+        )}
         {!infoPopup && !helpOpen && !paletteOpen && !settingsOpen && (
           <Box marginTop={1} flexShrink={0}>
-            {renderPrompt(contentW)}
+            {find ? <FindBar width={contentW} state={find} count={findHits.length} at={find.at} /> : renderPrompt(contentW)}
           </Box>
         )}
         {renderFooter(contentW)}
+        {statusCfg.enabled && (
+          <StatusLine
+            width={contentW}
+            config={statusCfg}
+            info={{
+              model: llm.model,
+              provider: providerName,
+              mode,
+              cwd,
+              projectDir: startCwd,
+              branch,
+              contextTokens,
+              contextLimit,
+              tokensPerSec: lastSpeed,
+              thinking: thinkingStatus(thinkingNow, thinkSupport),
+              version: getAppVersion(),
+              status: agentStatus,
+            }}
+          />
+        )}
       </Box>
 
       {/* ── Session sidebar ── */}
@@ -1743,6 +2171,7 @@ export const App: React.FC<AppProps> = ({
           mode={mode}
           nativeTools={nativeTools}
           rules={rules}
+          background={background}
         />
       )}
     </Box>

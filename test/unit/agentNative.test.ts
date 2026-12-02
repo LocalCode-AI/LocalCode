@@ -110,3 +110,23 @@ describe('agent loop with native tool calls', () => {
     await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 3000 })
   }, 20000)
 })
+
+describe('what a task ends with, for /usage', () => {
+  it('sums the prompt tokens the server read over every request and names the model', async () => {
+    const usage = (prompt: number, completion: number) => ({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: prompt, completion_tokens: completion, total_tokens: prompt + completion } })
+    const srv = await fakeServer([
+      [...call('c1', 'write_file', '{"path": "u.txt", "content": "x"}'), usage(1000, 20)],
+      [{ choices: [{ delta: { content: 'DONE: ok' } }] }, usage(1100, 10)],
+    ])
+    const dir = mkdtempSync(join(tmpdir(), 'lc-native-'))
+    const cm = ConfigManager.getInstance()
+    cm.set({ llm: { provider: 'lmstudio', model: 'usage-model', baseURL: srv.url, toolMode: 'native' } })
+    cm.trustPath(dir)
+    const agent = new AgentRuntime()
+    const done = new Promise<any>((r) => agent.on('done', r))
+    await agent.run('write u.txt', dir)
+    const result = await done
+    srv.close()
+    expect(result).toMatchObject({ tokenCount: 30, inputTokens: 2100, model: 'usage-model' })
+  })
+})

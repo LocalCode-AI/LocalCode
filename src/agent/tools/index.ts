@@ -1,8 +1,10 @@
 import { ToolCall, ToolResult } from '../../shared/types'
 import { globalRegistry } from '../../plugins/registry.js'
 import { runShell } from './shell'
+import { jobs } from './background'
 import { activateSkill } from '../../skills/skills'
 import { runHubTool } from '../../hub/tools'
+import { runThreadTool } from '../threads'
 import {
   readFileTool, writeFileTool, appendFileTool, editFileTool,
   deleteFileTool, moveFileTool, copyFileTool, createDirTool,
@@ -33,7 +35,16 @@ export async function executeTool(
     switch (tool) {
       // ── Shell ─────────────────────────────────────────────────────────────────
       case 'run_shell':
+        // "background": true starts it and returns at once (tools/background.ts); not once the task is stopped.
+        if (args.background === true || args.background === 'true') {
+          if (signal?.aborted) return { success: false, output: '', error: 'Command stopped: the task was cancelled.' }
+          return jobs.start(String(args.command || ''), String(args.cwd || cwd), { owner })
+        }
         return runShell(String(args.command || ''), String(args.cwd || cwd), onOutput, signal)
+      case 'shell_output':
+        return jobs.read(String(args.id || ''), owner)
+      case 'shell_stop':
+        return jobs.stopTool(String(args.id || ''), owner)
 
       // ── File system ───────────────────────────────────────────────────────────
       case 'read_file':
@@ -112,6 +123,13 @@ export async function executeTool(
       case 'agent_send':
       case 'agent_start':
         return runHubTool(tool, args, owner, { signal, cwd })
+
+      // ── A coordinator's threads (agent/threads.ts) ────────────────────────────
+      case 'threads_start':
+      case 'threads_status':
+      case 'thread_send':
+      case 'thread_result':
+        return runThreadTool(tool, args, owner)
 
       // ── LSP / Diagnostics ─────────────────────────────────────────────────────
       case 'lsp_check':

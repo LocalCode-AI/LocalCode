@@ -17,12 +17,15 @@ export type UiMode =
   | 'help'     // ? overlay
   | 'info'     // /help, /doctor etc. output panel
   | 'confirm'  // tool-approval dialog
+  | 'find'     // ctrl+f: the find bar in the prompt's place
   | 'picker'   // slash-command picker open
   | 'chat'     // normal editing
 
 /** The flags app.tsx already tracks, in priority order of resolution. */
 export interface UiModeFlags {
   popupOpen: boolean
+  /** ctrl+f: finding text in the chat. */
+  findOpen?: boolean
   helpOpen: boolean
   infoOpen: boolean
   confirmOpen: boolean
@@ -38,6 +41,8 @@ export function resolveUiMode(f: UiModeFlags): UiMode {
   if (f.helpOpen) return 'help'
   if (f.infoOpen) return 'info'
   if (f.confirmOpen) return 'confirm'
+  // A permission card that comes up while you search is answered first.
+  if (f.findOpen) return 'find'
   if (f.pickerOpen) return 'picker'
   return 'chat'
 }
@@ -87,13 +92,21 @@ export const HELP_GROUPS: HintGroup[] = [
     hints: [
       { keys: '↵', label: 'send message' },
       { keys: 'alt+↵ / ctrl+j', label: 'new line' },
-      { keys: '↵', label: 'add a message while the agent is running' },
+      { keys: '↵ (working)', label: 'queue a message: it goes out when the turn ends' },
+      { keys: 'tab (working)', label: 'steer: the agent gets the message before its next step' },
+      { keys: '↑ (empty prompt)', label: 'take the last queued message back to edit or clear it' },
+      { keys: '↵ (empty prompt)', label: 'send the messages a stop left waiting' },
       { keys: 'tab', label: 'accept completion, or cycle mode' },
       { keys: 'shift+tab', label: 'cycle mode backwards' },
       { keys: '↑ ↓', label: 'previous / next prompt from history' },
       { keys: 'esc', label: 'clear the input' },
       { keys: 'ctrl+k', label: 'clear the input' },
       { keys: 'ctrl+w / ctrl+u', label: 'delete word / to line start' },
+      { keys: 'ctrl+r', label: 'search your earlier prompts (all chats)' },
+      { keys: 'ctrl+t', label: 'thinking on, off or a level, for models that can think (/think)' },
+      { keys: 'ctrl+v / alt+v', label: 'paste an image from the clipboard' },
+      { keys: '/vim', label: 'vim keys: esc normal, i insert, h j k l w b e 0 $ x dd cw u' },
+      { keys: '/theme', label: 'colours: dark, light, contrast or yours from ~/.localcode/themes' },
     ],
   },
   {
@@ -114,6 +127,7 @@ export const HELP_GROUPS: HintGroup[] = [
       { keys: 'esc', label: 'back to the latest message' },
       { keys: 'drag', label: 'select text, copied when you let go' },
       { keys: 'click', label: 'open a step, copy an answer, edit a message' },
+      { keys: 'ctrl+f / /find', label: 'find text in this chat: n N or ↑ ↓ jump, esc ends' },
       { keys: 'ctrl+o', label: 'show the full reasoning of the last answer' },
       { keys: 'ctrl+b', label: 'show the full tool output of the last task' },
     ],
@@ -154,6 +168,13 @@ export interface FooterContext {
   hasReasoning?: boolean
   /** Share of the model's context window the conversation uses (0–1). */
   contextShare?: number
+  /** Commands running in the background: the hint opens /jobs. */
+  background?: number
+  /** Your messages waiting for the turn to end, and whether a stop paused them. */
+  queued?: number
+  queuePaused?: boolean
+  /** The find bar: typing the query, or jumping between hits. */
+  findPhase?: 'typing' | 'browse'
 }
 
 const NEXT_MODE: Record<Mode, string> = {
@@ -178,6 +199,20 @@ export function footerHints(ctx: FooterContext): Hint[] {
     case 'help':
       return [{ keys: 'esc', label: 'close' }]
 
+    case 'find':
+      return ctx.findPhase === 'browse'
+        ? [
+            { keys: 'n', label: 'older' },
+            { keys: 'N', label: 'newer' },
+            { keys: '/', label: 'edit' },
+            { keys: 'esc', label: 'close' },
+          ]
+        : [
+            { keys: 'enter', label: 'done' },
+            { keys: '↑↓', label: 'jump' },
+            { keys: 'esc', label: 'close' },
+          ]
+
     case 'info':
       return [
         { keys: '↑↓', label: 'scroll' },
@@ -197,13 +232,20 @@ export function footerHints(ctx: FooterContext): Hint[] {
 
     case 'chat':
     default: {
+      // Something left running in the background is worth knowing, working or not.
+      const bg: Hint[] = ctx.background ? [{ keys: '/jobs', label: `${ctx.background} in background` }] : []
+      // Your messages wait: up takes the last one back. A paused queue says the rest itself, above the prompt.
+      const waiting: Hint[] = ctx.queued && !ctx.queuePaused ? [{ keys: '↑', label: 'edit queued' }] : []
       if (ctx.isRunning) {
         return [
           { keys: 'ctrl+c', label: 'stop' },
-          { keys: 'enter', label: 'add a message' },
+          { keys: 'enter', label: 'queue' },
+          { keys: 'tab', label: 'steer' },
+          ...waiting,
+          ...bg,
         ]
       }
-      const hints: Hint[] = []
+      const hints: Hint[] = [...waiting, ...bg]
       // Close to the context limit, the way out comes first.
       if (ctx.contextShare !== undefined && ctx.contextShare >= 0.8) {
         hints.push({ keys: '/compact', label: `context ${Math.round(ctx.contextShare * 100)}% full` })

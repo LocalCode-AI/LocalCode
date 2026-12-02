@@ -12,7 +12,7 @@ import { isRewindMode } from '../core/rewind'
 import { ConfigManager } from '../config/ConfigManager'
 import { ChatSession, OUTPUT_TAIL, type ChatSessionOptions } from '../core/ChatSession'
 import { deleteChat, listChats, loadChat, renameChat, type ChatKind } from '../core/chatStore'
-import type { ChatEvent, ChatMode, DiffInfo, ErrorCode, PermissionChoice, StopReason } from '../core/events'
+import type { ChatEvent, ChatMode, DiffInfo, ErrorCode, PermissionChoice, QueueState, StopReason } from '../core/events'
 import { Presence, sessionTarget } from '../hub/presence'
 import { HUB_ERROR } from '../hub/types'
 import { LLMRouter } from '../llm/LLMRouter'
@@ -24,6 +24,7 @@ import { fuzzyScore } from '../shared/utils'
 import { getAppVersion } from '../shared/version'
 import { reservedCommands, enabledSkills, discoverSkills, readSkill, isEditableSkill, saveSkill, deleteSkill } from '../skills/skills'
 import { CHAT_REFUSAL } from '../agent/AgentRuntime'
+import { TASK_TOOL } from '../agent/subagents'
 import { isForeignKind, unknownKind } from '../hub/foreign'
 import { AgentChat, agentKinds, deleteAgentChat, findImportedChat, isAgentChatId, listAgentChats, loadAgentChat, newAgentChatId } from './agentChats'
 import { followExternalSession, listExternalSessions, readExternalSession, type ExternalSession } from './externalSessions'
@@ -33,12 +34,43 @@ import { acpToolKind, acpToolTitle } from './toolKinds'
 import { hookViews } from '../hooks-runtime'
 import { ruleLabel, setUserRules, validateRules } from '../security/permissionRules'
 import { isMcpTool, mcp } from '../mcp/manager'
+import { addTemplate, templateViews } from '../mcp/templates'
 import { registerWorktree, withWorktree } from './worktree'
+import { registerContext } from './context'
+import { registerUsage } from './usage'
+import { registerSearch } from './search'
+import { registerMemory } from './memory'
+import { conflictText, usableCommands } from '../skills/customCommands'
+import { registerJobs } from './jobs'
+import { queueNotice, registerQueue } from './queue'
+import { registerThinking } from './thinking'
+import { goalNotice, registerGoal } from './goal'
+import type { GoalView } from '../core/goal'
+import { jobs } from '../agent/tools/background'
+import { registerBtw } from './btw'
+import { forkSession, registerFork } from './fork'
+import { ClientAsks, TurnWatch } from './reattach'
+import { btwQuestion, type BtwAsker } from '../core/btw'
+import { forkCommand } from '../core/fork'
+import { THREADS_FROM, threads, type ForeignSink, type ForeignThread, type ThreadHost } from '../agent/threads'
+import { registerThreads } from './threads'
+import { registerAutomations, type AutomationsOptions } from './automations'
+import { allowsWithoutAsking } from '../automations/run'
+import { registerVoice } from './voice'
+import { registerChanges } from './changes'
+import { registerPreview } from './preview'
 
 export interface AcpServerOptions {
   createSession?: (o: ChatSessionOptions) => ChatSession
   /** Where the chats meet other agents; default: the process-wide one. */
   presence?: Presence
+  /** Side questions (/btw): tests pass a fake model; default: the chat's model. */
+  btwAsker?: (session: ChatSession) => BtwAsker
+  /**
+   * The automations' clock (src/acp/automations.ts): it starts when the desktop app connects.
+   * Tests pass their own time and timers, or false to never start it.
+   */
+  automationClock?: AutomationsOptions['clock'] | false
 }
 
 export interface AcpServer {
@@ -67,17 +99,37 @@ const PERMISSION_OPTIONS = [
 type Update = { sessionUpdate: string; [key: string]: unknown }
   | { sessionUpdate: 'notice'; severity: 'info' | 'error'; title: string; code?: ErrorCode }
 
-/** Enabled skills as slash commands for the client's menu; built-ins and plugin commands keep their names. `cwd` null: the user's only. */
+/**
+ * Your own commands (~/.localcode/commands, a trusted project's .localcode/commands) and enabled
+ * skills as slash commands for the client's menu; built-ins and plugin commands keep their names,
+ * and a command wins over a skill of the same name. `cwd` null: the user's only.
+ */
 function skillCommands(cwd: string | null) {
   const reserved = reservedCommands()
-  return enabledSkills(cwd)
-    .filter((s) => !reserved.has(s.name))
-    .map((s) => ({ name: s.name, description: s.description.slice(0, 100), input: { hint: 'what to do with it' } }))
+  const own = usableCommands(cwd, reserved).commands
+  const taken = new Set(own.map((c) => c.name))
+  return [
+    ...own.map((c) => ({
+      name: c.name, description: c.description.slice(0, 100),
+      ...(c.takesArguments ? { input: { hint: c.argumentHint || 'what to pass to it' } } : {}),
+    })),
+    ...enabledSkills(cwd)
+      .filter((s) => !reserved.has(s.name) && !taken.has(s.name))
+      .map((s) => ({ name: s.name, description: s.description.slice(0, 100), input: { hint: 'what to do with it' } })),
+  ]
 }
 
 const fail = (code: number, message: string) => ({ code, message })
 const badParams = (message: string) => fail(RPC.INVALID_PARAMS, message)
 const textBlock = (text: string) => ({ type: 'text', text })
+
+/** What a thread with another agent reports to its coordinator's board: its steps and its words. */
+function threadNews(sink: ForeignSink | undefined, u: Update): void {
+  if (!sink) return
+  const x = u as any
+  if (x.sessionUpdate === 'tool_call' && typeof x.title === 'string') sink.step(x.title)
+  else if (x.sessionUpdate === 'agent_message_chunk' && x.content?.type === 'text') sink.text(String(x.content.text ?? ''))
+}
 const isMode = (m: unknown): m is ChatMode => MODES.some((x) => x.id === m)
 const isChoice = (c: unknown): c is PermissionChoice => c === 'allow' || c === 'always' || c === 'rule' || c === 'deny'
 
@@ -154,15 +206,20 @@ class UpdateMapper {
           this.delivered = true
           ctx.turn('start')
         }
-        // A live prompt is already on the client's screen; only other senders' are news.
-        if (!ctx.live || e.from !== undefined) {
+        // A live prompt is already on the client's screen; only other senders' are news,
+        // and yours that waited in the queue (the client shows those as waiting until now).
+        if (!ctx.live || e.from !== undefined || e.queued || e.goal) {
           ctx.send({
             sessionUpdate: 'user_message_chunk', content: textBlock(e.text),
             // Each replayed message of yours is a message of its own, even two in a row.
-            _meta: { localcode: e.from !== undefined ? { from: e.from } : { turn: this.own++ } },
+            // goal: the chat's goal (/goal) sent it, a turn no session/prompt asked for.
+            _meta: { localcode: e.from !== undefined ? { from: e.from } : ctx.live ? { queued: true, ...(e.late ? { late: true } : {}), ...(e.goal ? { goal: true } : {}) } : { turn: this.own++, ...(e.goal ? { goal: true } : {}) } },
           })
         }
         return
+      case 'steer':
+        // A message sent into the turn, now with the model: never one rewind goes back to.
+        return ctx.send({ sessionUpdate: 'user_message_chunk', content: textBlock(e.text), _meta: { localcode: { steer: true } } })
       case 'text': return ctx.send({ sessionUpdate: 'agent_message_chunk', content: textBlock(e.delta) })
       case 'thought': return ctx.send({ sessionUpdate: 'agent_thought_chunk', content: textBlock(e.delta) })
       case 'error':
@@ -193,6 +250,8 @@ class UpdateMapper {
           ...(diff ? { content: [diffContent(diff, ctx.cwd())] } : {}),
           _meta: { localcode: {
             dangerous: e.dangerous, reason: e.reason, ...(e.from !== undefined ? { from: e.from } : {}),
+            // A subagent asks: the task call it belongs to, and its name.
+            ...(e.parent ? { parent: e.parent, ...(e.subagent ? { subagent: e.subagent } : {}) } : {}),
             // The change in hunks: the answer's _meta.localcode.rejectHunks may leave some out.
             ...(e.diff?.hunks ? { hunks: e.diff.hunks } : {}),
           } },
@@ -206,7 +265,7 @@ class UpdateMapper {
           ctx.send({ sessionUpdate: 'tool_call_update', toolCallId: e.id, status: 'in_progress' })
         } else {
           this.tools.set(e.id, this.newTool())
-          ctx.send({ ...this.callFields(e.id, e.tool, e.args), status: 'in_progress' })
+          ctx.send({ ...this.callFields(e.id, e.tool, e.args, e.parent), status: 'in_progress' })
         }
         return
       case 'tool_output': {
@@ -259,8 +318,9 @@ class UpdateMapper {
    * A replay never shows a foreign request as waiting: its answer can only come
    * through the request that asked it, so the card is closed as not allowed.
    */
-  closeAsks(): void {
-    for (const id of this.asks) this.ctx.send({ sessionUpdate: 'tool_call_update', toolCallId: id, status: 'failed' })
+  closeAsks(waiting: (id: string) => boolean = () => false): void {
+    // A question still open is asked again instead (src/acp/reattach.ts); its card stays.
+    for (const id of this.asks) if (!waiting(id)) this.ctx.send({ sessionUpdate: 'tool_call_update', toolCallId: id, status: 'failed' })
     this.asks.clear()
   }
 
@@ -272,12 +332,16 @@ class UpdateMapper {
     return { output: '', lastSent: 0, timer: null }
   }
 
-  private callFields(id: string, tool: string, args: Record<string, unknown>): Update {
+  /** `parent`: a subagent's step, the id of its task call (_meta.localcode.parent). */
+  private callFields(id: string, tool: string, args: Record<string, unknown>, parent?: string): Update {
     // A chat has no folder ('' here): its calls name no location.
     const cwd = this.ctx.cwd()
+    // The task call names its subagent, so a client can draw it as a branch of its own.
+    const meta = parent ? { parent } : tool === TASK_TOOL && typeof args.agent === 'string' ? { subagent: args.agent } : null
     return {
       sessionUpdate: 'tool_call', toolCallId: id, title: acpToolTitle(tool, args, cwd || undefined), kind: acpToolKind(tool), rawInput: args,
       ...(cwd && typeof args.path === 'string' && args.path ? { locations: [{ path: resolve(cwd, args.path) }] } : {}),
+      ...(meta ? { _meta: { localcode: meta } } : {}),
     }
   }
 
@@ -370,8 +434,8 @@ function sessionKind(p: any): ChatKind {
   throw badParams('kind is code or chat')
 }
 
-/** A chat's only command; the others work on a project. */
-const CHAT_COMMANDS = ACP_COMMANDS.filter((c) => c.name === 'compact')
+/** A chat's commands; the others work on a project. */
+export const CHAT_COMMANDS = ACP_COMMANDS.filter((c) => c.name === 'compact' || c.name === 'context' || c.name === 'btw' || c.name === 'fork' || c.name === 'goal')
 
 /** The command menu of a session: a chat gets compact and the user's skills. */
 function commandsFor(session: ChatSession) {
@@ -440,9 +504,25 @@ async function promptInput(blocks: unknown, cwd: string): Promise<PromptInput> {
 }
 
 export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.WritableStream, opts: AcpServerOptions = {}): AcpServer {
-  const peer = new RpcPeer(input, output)
+  // A new initialize is a new client on the same agent (the desktop app's page reloaded): answers
+  // to the old one are dropped, and what still runs is shown to the new one (src/acp/reattach.ts).
+  const peer = new RpcPeer(input, output, { newClientOn: 'initialize' })
+  const asks = new ClientAsks((params) => peer.request<any>('session/request_permission', params))
+  const turns = new TurnWatch(() => peer.generation)
+  /** The client generation that last asked for the chat list (see _localcode/chats/list). */
+  let listedFor = 0
+  /** Tells a client that loads a chat what still runs in it, and asks it again what still waits. */
+  const reattach = (sessionId: string, running: boolean) => {
+    if (running) {
+      peer.notify('_localcode/turn', { sessionId, state: 'start' })
+      turns.reattached(sessionId)
+    }
+    asks.resend(sessionId)
+  }
   const createSession = opts.createSession ?? ((o: ChatSessionOptions) => new ChatSession(o))
   const sessions = new Map<string, Live>()
+  /** Chats an automation runs in right now, with what they may do without asking (src/acp/automations.ts). */
+  const automationAllow = new Map<string, readonly string[]>()
   const presence = opts.presence ?? Presence.get()
   let clientCapabilities: any = {}
   const cm = () => ConfigManager.getInstance()
@@ -466,13 +546,19 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
 
   // Chats with Claude Code, Codex and the other agents, by chat id.
   const agentChats = new Map<string, AgentChat>()
+  /** Chats with other agents that are threads of a coordinator: what they report back (src/agent/threads.ts). */
+  const threadSinks = new Map<string, ForeignSink>()
   const agentHost = {
-    update: (sessionId: string, u: Update) => update(sessionId, u),
+    update: (sessionId: string, u: Update) => { threadNews(threadSinks.get(sessionId), u); update(sessionId, u) },
     turn: (sessionId: string, state: 'start' | 'end') => peer.notify('_localcode/turn', { sessionId, state }),
     notice: (sessionId: string, severity: 'info' | 'error', text: string) => update(sessionId, clientCapabilities?.session?.notices
       ? { sessionUpdate: 'notice', severity, title: text }
       : { sessionUpdate: 'agent_thought_chunk', content: textBlock(text) }),
-    ask: (params: any) => peer.request<any>('session/request_permission', params),
+    ask: (params: any) => {
+      const sink = threadSinks.get(params?.sessionId)
+      sink?.waiting(true)
+      return asks.ask(params).finally(() => sink?.waiting(false))
+    },
     following: (sessionId: string, on: boolean) => peer.notify('_localcode/agents/following', { sessionId, following: on }),
   }
   /** A chat opened from a session still open in its terminal shows what comes in there, until you write in it. */
@@ -486,6 +572,7 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
       if (found?.session.live && chat.refresh(found.updates, found.session.updatedAt)) followLive(chat, found.session, found.all)
     }
     chat.replay()
+    reattach(chat.id, chat.busy)
     return {}
   }
   /** The agent chat `id`, opened from disk when it is not open yet; null when it is none. */
@@ -511,8 +598,11 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
     notices: () => !!clientCapabilities?.session?.notices,
     usageSize: () => contextSize(LLMRouter.forMode(cm().get().llm, session.mode)),
     ask: (e) => {
+      // An automation's run answers what its own list allows; everything else is asked as always.
+      const allowed = automationAllow.get(session.id)
+      if (allowed && allowsWithoutAsking(allowed, e)) return session.answerPermission(e.id, 'allow')
       const options = permissionOptions(e)
-      peer.request<any>('session/request_permission', {
+      asks.ask({
         sessionId: session.id,
         toolCall: { toolCallId: e.id },
         options,
@@ -532,6 +622,12 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
   const open = (session: ChatSession): Live => {
     const live: Live = { session, mapper: mapper(session, true), presenceKey: '', command: null, commandsSent: false, commandsSig: '', cancels: 0 }
     session.on('event', (e: ChatEvent) => live.mapper.push(e))
+    // What waits for its turn (src/acp/queue.ts), and turns that start on their own: a queued message
+    // of yours once the turn before it ends, a late steer. The client keeps the chat running through them.
+    session.on('queue', (q: QueueState) => peer.notify('_localcode/queue', queueNotice(session.id, q)))
+    session.on('turn', (state: 'start' | 'end') => peer.notify('_localcode/turn', { sessionId: session.id, state }))
+    // The chat's goal, whenever it changes (src/acp/goal.ts).
+    session.on('goal', (g: GoalView | null) => peer.notify('_localcode/goal', goalNotice(session.id, g)))
     live.presenceKey = presence.add(sessionTarget(session))
     sessions.set(session.id, live)
     // A project chat's MCP servers start with it (a project's own only once allowed).
@@ -545,10 +641,29 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
     return live
   }
 
+  // ── thinking on or off: a session config option (src/acp/thinking.ts) ──
+  const thinking = registerThinking(peer, {
+    session: (id) => sessions.get(id)?.session ?? null,
+    sessions: () => [...sessions.values()].map((l) => l.session),
+    isAgentChat: isAgentChatId,
+    update: (sessionId, u) => update(sessionId, u as Update),
+  })
+
+  /** Command files that lost their name to a built-in or plugin command: each is said once while the agent runs. */
+  const toldConflicts = new Set<string>()
+  const tellConflicts = (live: Live) => {
+    for (const k of usableCommands(live.session.kind === 'chat' ? null : live.session.cwd, reservedCommands()).conflicts) {
+      if (k.with === 'skill' || toldConflicts.has(k.command.file)) continue
+      toldConflicts.add(k.command.file)
+      live.mapper.push({ kind: 'notice', text: conflictText(k) })
+    }
+  }
+
   const sendCommands = (live: Live, availableCommands = commandsFor(live.session)) => {
     live.commandsSent = true
     live.commandsSig = JSON.stringify(availableCommands)
     update(live.session.id, { sessionUpdate: 'available_commands_update', availableCommands })
+    tellConflicts(live)
   }
 
   /** After a turn: skills edited on disk, in the TUI or by a trust grant reach the menu. */
@@ -565,6 +680,8 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
 
   peer.onRequest('initialize', (p: any) => {
     clientCapabilities = p?.clientCapabilities ?? {}
+    // The desktop app keeps the automations' clock going while it is open (other clients do not).
+    if (p?.clientInfo?.name === 'localcode-desktop' && opts.automationClock !== false) automations.startClock()
     return {
       protocolVersion: 1,
       agentCapabilities: { loadSession: true, promptCapabilities: { image: true, embeddedContext: true } },
@@ -593,7 +710,10 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
     setImmediate(() => { if (!live.commandsSent) sendCommands(live) })
     // A chat has build mode only, so a client offers no mode picker.
     const availableModes = session.kind === 'chat' ? MODES.filter((m) => m.id === 'build') : MODES
-    return { sessionId: session.id, modes: { currentModeId: session.mode, availableModes } }
+    // Thinking on or off, when the model can be told: now if known, else once the server said.
+    const configOptions = thinking.initial(session)
+    setImmediate(() => void thinking.announce(session))
+    return { sessionId: session.id, modes: { currentModeId: session.mode, availableModes }, ...(configOptions ? { configOptions } : {}) }
   })
 
   peer.onRequest('session/load', (p: any) => {
@@ -616,13 +736,40 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
     transcript.forEach((e, i) => { if (e.kind !== 'usage' || i === lastUsage) replay.push(e) })
     // A turn that never ended (the agent was killed) left its calls open.
     if (!live.session.busy) replay.failOpen()
-    replay.closeAsks()
+    replay.closeAsks((id) => asks.waiting(live.session.id, id))
     replay.dispose()
     sendCommands(live)
+    // Its thinking setting, as a config option (sent again: the client may be new).
+    thinking.forget(live.session.id)
+    void thinking.announce(live.session)
+    // A client opening the chat again sees what still waits.
+    const queue = live.session.queueState
+    // And its goal, if it has one.
+    const goal = live.session.goal.view()
+    if (goal) peer.notify('_localcode/goal', goalNotice(live.session.id, goal))
+    if (queue.items.length) peer.notify('_localcode/queue', queueNotice(live.session.id, queue))
+    // A coordinator's threads as they stand (the page may be new, its threads still running).
+    const board = threads.view(live.session.id)
+    if (board) peer.notify('_localcode/threads/changed', { sessionId: board.coordinator, board })
+    // A turn still running (the page reloaded while it ran) goes on showing, with its open question.
+    reattach(live.session.id, live.session.busy)
     return {}
   })
 
   peer.onRequest('session/prompt', async (p: any) => {
+    // Its end is sent as _localcode/turn end when the client now there did not ask it (reattach).
+    const id = typeof p?.sessionId === 'string' && (isAgentChatId(p.sessionId) || sessions.has(p.sessionId)) ? p.sessionId : null
+    const watched = id ? turns.start(id) : null
+    try {
+      return await promptRequest(p)
+    } finally {
+      if (id && watched && turns.end(watched)) peer.notify('_localcode/turn', { sessionId: id, state: 'end' })
+      // Nothing runs there any more: a question no client answered is over.
+      if (id && !(sessions.get(id)?.session.busy || agentChats.get(id)?.busy)) asks.drop(id)
+    }
+  })
+
+  const promptRequest = async (p: any) => {
     const chat = agentChat(p?.sessionId)
     if (chat) {
       if (!Array.isArray(p?.prompt)) throw badParams('prompt is required')
@@ -639,9 +786,38 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
     // Cancelled or deleted while the attachments loaded.
     if (live.cancels !== cancels || sessions.get(live.session.id) !== live) return { stopReason: 'cancelled' }
     for (const note of skipped) live.mapper.push({ kind: 'notice', text: note })
+    // A side question: answered as message chunks that the chat does not keep (src/acp/btw.ts).
+    const aside = btwQuestion(text)
+    if (aside !== null) {
+      const ctrl = new AbortController()
+      live.command = ctrl
+      try {
+        await btw.inline(live.session, aside, (t) => update(live.session.id, { sessionUpdate: 'agent_message_chunk', content: textBlock(t) }), ctrl.signal)
+      } finally {
+        if (live.command === ctrl) live.command = null
+      }
+      return { stopReason: ctrl.signal.aborted ? 'cancelled' : 'end_turn' }
+    }
+    // /fork, /branch: a client without LocalCode's fork action is told where the copy is.
+    const fork = forkCommand(text)
+    if (fork) {
+      let reply: string
+      if ('error' in fork) reply = fork.error
+      else {
+        try {
+          const made = await forkSession(forkHost, live.session.id, { ...(fork.message ? { turn: fork.message - 1 } : {}), worktree: fork.worktree })
+          reply = `Forked into a new chat: ${made.title}. Open it from your chats.`
+        } catch (e) {
+          reply = (e as Error)?.message ?? String(e)
+        }
+      }
+      // Said after the copy is made, so the fork does not hold this reply.
+      live.session.commandReply(text.trim(), reply)
+      return { stopReason: 'end_turn' }
+    }
     const cmd = parseSlashCommand(text)
     let reason: StopReason
-    if (cmd && live.session.kind === 'chat' && cmd !== 'compact' && cmd !== 'remember') {
+    if (cmd && live.session.kind === 'chat' && cmd !== 'compact' && cmd !== 'remember' && cmd !== 'context' && cmd !== 'goal' && cmd !== 'usage') {
       // /init, /review and /undo work on a project folder.
       live.session.commandReply(text.trim(), CHAT_REFUSAL)
       reason = 'end_turn'
@@ -652,7 +828,7 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
         reason = await runSlashCommand(cmd, {
           session: live.session,
           // The session sends it on as an agent message and keeps it for session/load.
-          say: (t) => live.session.commandReply(cmd === 'remember' ? text.trim() : `/${cmd}`, t),
+          say: (t) => live.session.commandReply(cmd === 'remember' || cmd === 'goal' || cmd === 'usage' ? text.trim() : `/${cmd}`, t),
           signal: ctrl.signal,
           input: text,
         })
@@ -665,7 +841,7 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
     commandsIfChanged(live)
     // The error itself already went out as a message.
     return { stopReason: reason === 'error' ? 'end_turn' : reason }
-  })
+  }
 
   peer.onNotification('session/cancel', (p: any) => {
     if (isAgentChatId(p?.sessionId)) { agentChats.get(p.sessionId)?.cancel(); return }
@@ -674,6 +850,8 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
     live.cancels++
     live.command?.abort()
     live.session.cancel()
+    // Stop is the user stepping in: a goal waits for them (also while only its check runs).
+    live.session.goal.stopped()
   })
 
   peer.onRequest('session/set_mode', (p: any) => {
@@ -687,15 +865,33 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
     // setMode reports a change itself; an unchanged mode is confirmed here.
     if (live.session.mode === p.modeId) update(live.session.id, { sessionUpdate: 'current_mode_update', currentModeId: p.modeId })
     else live.session.setMode(p.modeId)
+    // Plan and debug mode may run on a model of their own.
+    void thinking.announce(live.session)
     return {}
   })
 
   // ── LocalCode extensions ───────────────────────────────────────────────────
 
   peer.onRequest('_localcode/chats/list', () => {
+    // A chat in its first turn may not be on disk yet (saves wait up to 5 s): a page that reloads
+    // then would lose it from its list.
+    for (const live of sessions.values()) live.session.flush()
     const open = new Map([...agentChats.values()].map((c) => [c.id, c.summary()]))
     const stored = listAgentChats().filter((c) => !open.has(c.id))
-    return [...listChats().map(withWorktree), ...open.values(), ...stored].sort((a, b) => b.updatedAt - a.updatedAt)
+    // A client that just started (a reloaded page) is asked once more what still waits for an answer:
+    // after this list, so it knows the chats; their cards and notices come back without opening them.
+    if (listedFor !== peer.generation) {
+      listedFor = peer.generation
+      setImmediate(() => asks.resend())
+    }
+    // What runs or waits right now, so a client that just started (a reloaded page) shows it at once.
+    const now = (c: { id: string }) => {
+      const running = sessions.get(c.id)?.session.busy ?? agentChats.get(c.id)?.busy ?? false
+      const waiting = asks.waiting(c.id)
+      return running || waiting ? { ...c, ...(running ? { running: true } : {}), ...(waiting ? { waiting: true } : {}) } : c
+    }
+    // Threads say which coordinator they belong to, and a coordinator how its threads stand (src/agent/threads.ts).
+    return [...listChats().map(withWorktree), ...open.values(), ...stored].sort((a, b) => b.updatedAt - a.updatedAt).map(now).map((c) => threads.withLink(c))
   })
 
   // The agents the app can open chats with, and whether they are installed.
@@ -738,6 +934,9 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
 
   peer.onRequest('_localcode/chats/delete', (p: any) => {
     if (typeof p?.id !== 'string') throw badParams('id is required')
+    // A coordinator's threads stop with it; a thread leaves its coordinator's board.
+    threads.forget(p.id)
+    threadSinks.delete(p.id)
     if (isAgentChatId(p.id)) {
       const chat = agentChats.get(p.id)
       agentChats.delete(p.id)
@@ -755,7 +954,10 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
       live.mapper.dispose()
       presence.remove(live.presenceKey)
       sessions.delete(p.id)
+      thinking.forget(p.id)
     }
+    // Its background commands end with it.
+    jobs.stopOwner(p.id)
     if (!deleteChat(p.id) && !live) throw fail(NOT_FOUND, `Chat not found: ${p.id}`)
     return {}
   })
@@ -799,6 +1001,8 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
     if (def.kind === 'action' || !def.set) throw badParams(`${def.id} cannot be set this way`)
     def.set(cm(), settingValue(def.id, p?.value))
     if (def.id === 'hub') presence.refresh()
+    // Another server, address or default: the thinking switch of every chat may change.
+    if (def.id === 'provider' || def.id === 'url' || def.id === 'thinking') thinking.announceAll()
     return settingsView(cm().get())
   })
 
@@ -939,6 +1143,8 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
     const llm = cm().get().llm
     if (mode) cm().setLLM({ modeModels: { ...llm.modeModels, [mode]: p.model } })
     else cm().setLLM({ model: p.model })
+    // Another model may think differently: each chat's switch follows it.
+    thinking.announceAll()
     return modelList()
   })
 
@@ -1007,12 +1213,25 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
     if ('error' in r) throw badParams(r.error)
     return mcpList(cwd)
   })
+  // Ready-made servers (src/mcp/templates.ts): the client shows the exact command and asks; only then it adds.
+  peer.onRequest('_localcode/mcp/templates', () => ({ templates: templateViews() }))
+  peer.onRequest('_localcode/mcp/add', (p: any) => {
+    const cwd = mcpCwd(p)
+    if (typeof p?.template !== 'string' || !p.template) throw badParams('template is required')
+    // The client asked the user first and says so; a call without it adds nothing.
+    if (p?.confirmed !== true) throw badParams('confirmed must be true: show the command and ask first')
+    const r = addTemplate(p.template)
+    if ('error' in r) throw badParams(r.error)
+    return mcpList(cwd)
+  })
   const mcpChanged = () => peer.notify('_localcode/mcp/changed', {})
   mcp.on('changed', mcpChanged)
 
   // ── a chat on a branch of its own (src/acp/worktree.ts) ──
   registerWorktree(peer, {
-    session: (id) => sessions.get(id)?.session ?? null,
+    // A thread's chat opens for its branch's actions even when no client opened it yet.
+    session: (id) => sessions.get(id)?.session ?? (threads.isThread(id) ? threadHost.openChat(id) : null),
+    acted: (session, outcome) => threads.noteOutcome(session.id, outcome),
     isAgentChat: isAgentChatId,
     moved: (session) => {
       mcp.ensure(session.cwd)
@@ -1020,6 +1239,108 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
       if (live) commandsIfChanged(live)
     },
   })
+
+  // ── background commands (src/acp/jobs.ts) ──
+  const stopJobNews = registerJobs(peer, { isOpen: (id) => sessions.has(id) })
+  // Project files in the desktop app's preview, from a file server of the agent's own (src/acp/preview.ts).
+  const preview = registerPreview(peer, {
+    root: (id) => {
+      const live = sessions.get(id)?.session
+      if (live) return live.kind === 'chat' ? null : live.cwd
+      if (isAgentChatId(id)) return agentChats.get(id)?.cwd ?? loadAgentChat(id)?.cwd ?? null
+      const stored = loadChat(id)
+      return stored && stored.kind !== 'chat' ? stored.cwd : null
+    },
+  })
+
+  // ── messages while the agent works: queue and steer (src/acp/queue.ts) ──
+  registerQueue(peer, { session: (id) => sessions.get(id)?.session ?? null, isAgentChat: isAgentChatId })
+  registerContext(peer, { session: (id) => sessions.get(id)?.session ?? null, isAgentChat: isAgentChatId })
+  // What LocalCode counted on this computer (/usage), read from its own files.
+  registerUsage(peer)
+  // Full text search over every chat, and your notes for every project (src/acp/search.ts, src/acp/memory.ts).
+  const search = registerSearch(peer, { flush: () => { for (const live of sessions.values()) live.session.flush() } })
+  registerMemory(peer)
+  // ── a goal the agent works toward over many turns (src/acp/goal.ts) ──
+  registerGoal(peer, { session: (id) => sessions.get(id)?.session ?? null, isAgentChat: isAgentChatId })
+
+  // ── side questions and forks (src/acp/btw.ts, src/acp/fork.ts) ──
+  const btw = registerBtw(peer, { session: (id) => sessions.get(id)?.session ?? null, isAgentChat: isAgentChatId, asker: opts.btwAsker })
+  const forkHost = { session: (id: string) => sessions.get(id)?.session ?? null, isAgentChat: isAgentChatId }
+  registerFork(peer, forkHost)
+  // ── what the agent changed in a chat: the changes view (src/acp/changes.ts) ──
+  registerChanges(peer, forkHost)
+
+  // ── threads of a coordinator chat (src/acp/threads.ts, src/agent/threads.ts) ──
+  const foreignThread = (chat: AgentChat): ForeignThread => ({
+    id: chat.id,
+    prompt: async (text, o = {}) => {
+      // The coordinator's model: labelled as another agent's message, so its cards offer no "always".
+      if (o.from !== undefined) {
+        try {
+          await chat.deliver(text, o.from, 1)
+          return 'end_turn'
+        } catch (e) {
+          if (/^Cancelled/.test(String((e as Error)?.message))) return 'cancelled'
+          throw e
+        }
+      }
+      // Your plan's task: no client sent it, so the turn and the message are announced here.
+      peer.notify('_localcode/turn', { sessionId: chat.id, state: 'start' })
+      update(chat.id, { sessionUpdate: 'user_message_chunk', content: textBlock(text), _meta: { localcode: { queued: true } } })
+      try {
+        return await chat.prompt([{ type: 'text', text }])
+      } finally {
+        peer.notify('_localcode/turn', { sessionId: chat.id, state: 'end' })
+      }
+    },
+    cancel: () => chat.cancel(),
+  })
+  const threadHost: ThreadHost = {
+    createChat: (cwd) => {
+      const live = open(createSession({ cwd }))
+      setImmediate(() => { if (!live.commandsSent && sessions.get(live.session.id) === live) sendCommands(live) })
+      return live.session
+    },
+    openChat: (id) => {
+      const live = sessions.get(id)
+      if (live) return live.session
+      const stored = loadChat(id)
+      return stored && stored.kind !== 'chat' ? open(createSession({ stored })).session : null
+    },
+    startForeign: (agent, cwd, title, sink) => {
+      const id = newAgentChatId()
+      const chat = new AgentChat(id, agent, cwd, agentHost, presence)
+      chat.title = title
+      agentChats.set(id, chat)
+      threadSinks.set(id, sink)
+      return foreignThread(chat)
+    },
+    openForeign: (id, sink) => {
+      let chat: AgentChat | null = null
+      try { chat = agentChat(id) } catch { return null }
+      if (!chat) return null
+      threadSinks.set(id, sink)
+      return foreignThread(chat)
+    },
+    changed: (board) => peer.notify('_localcode/threads/changed', { sessionId: board.coordinator, board }),
+    note: (id, text) => threadHost.openChat(id)?.notice(text),
+    summarize: (id, text, display) => { void threadHost.openChat(id)?.prompt(text, { from: THREADS_FROM, display }) },
+  }
+  threads.attach(threadHost)
+  registerThreads(peer, { isAgentChat: isAgentChatId })
+
+  // ── automations: scheduled runs, each in a chat of its own (src/acp/automations.ts) ──
+  const automations = registerAutomations(peer, {
+    startChat: (cwd, mode) => {
+      const live = open(createSession({ cwd, mode }))
+      setImmediate(() => { if (!live.commandsSent && sessions.get(live.session.id) === live) sendCommands(live) })
+      return live.session
+    },
+    autoAllow: (sessionId, allow) => { if (allow) automationAllow.set(sessionId, allow); else automationAllow.delete(sessionId) },
+  }, opts.automationClock ? { clock: opts.automationClock } : {})
+  // Dictation in the desktop app: audio to the user's Whisper server (src/acp/voice.ts).
+  const voice = registerVoice(peer, { config: () => cm().get() })
 
   peer.onRequest('_localcode/update/check', () => checkForUpdate(getAppVersion(), { force: true }))
 
@@ -1034,13 +1355,26 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
     if (shut) return
     shut = true
     presence.off('changed', agentsChanged)
+    automations.shutdown()
     mcp.off('changed', mcpChanged)
     void mcp.stopAll()
+    // Background commands end with the agent (also at exit, see agent/tools/background.ts).
+    stopJobNews()
+    preview.stop()
+    search.stop()
+    voice.stop()
+    jobs.stopAll()
+    // Nothing more starts; a board on disk says which threads ran (they come back as stopped).
+    if (threads.attached) threads.shutdown()
     for (const chat of agentChats.values()) chat.dispose()
     agentChats.clear()
     for (const live of sessions.values()) {
       live.command?.abort()
+      // A goal stays as it was, saved: it comes back paused the next time (core/goal.ts).
+      live.session.goal.dispose()
       live.session.cancel()
+      // Nothing will run what waits; its prompts end as cancelled.
+      live.session.clearQueue()
       live.session.flush()
       live.mapper.dispose()
       presence.remove(live.presenceKey)

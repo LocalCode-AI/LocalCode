@@ -43,6 +43,8 @@ export interface WorktreeHost {
   isAgentChat(id: unknown): boolean
   /** The chat moved to another folder: start what belongs to it there. */
   moved(session: ChatSession): void
+  /** The chat's branch was merged, kept or discarded (a thread's card follows, src/agent/threads.ts). */
+  acted?(session: ChatSession, outcome: 'merged' | 'kept' | 'discarded'): void
 }
 
 /** A refusal the user reads: the client shows the message as it is. */
@@ -149,6 +151,7 @@ export function registerWorktree(peer: RpcPeer, host: WorktreeHost): void {
     const info = worktreeOf(session)
     const result = await run(info, () => mergeWorktree(info, session.title))
     session.moveTo(session.cwd, result.message)
+    if (result.merged) host.acted?.(session, 'merged')
     return { ...result, ...(await view(session.cwd)) }
   })
 
@@ -163,6 +166,7 @@ export function registerWorktree(peer: RpcPeer, host: WorktreeHost): void {
       ? `Kept branch ${info.branch} and removed its folder. Back in your folder; git switch ${info.branch} picks it up.`
       : `Discarded branch ${info.branch} and its folder. Back in your folder.`)
     host.moved(session)
+    host.acted?.(session, keep ? 'kept' : 'discarded')
     return view(session.cwd)
   }
   peer.onRequest('_localcode/worktree/keep', leave(true))

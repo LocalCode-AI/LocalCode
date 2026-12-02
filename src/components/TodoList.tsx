@@ -46,9 +46,14 @@ export function upsertTodoList(prev: AgentMessage[], toolCall: ToolCall, toolRes
 }
 
 const GLYPH: Record<TodoStatus, string> = { pending: '□', in_progress: '■', completed: '✓' }
-const GLYPH_COLOR: Record<TodoStatus, string> = { pending: theme.textFaint, in_progress: theme.primary, completed: theme.success }
+// Getters: the theme can change while the app runs (/theme).
+const GLYPH_COLOR: Record<TodoStatus, string> = {
+  get pending() { return theme.textFaint }, get in_progress() { return theme.primary }, get completed() { return theme.success },
+}
 // Done steps step back; the running one is the brightest line.
-const TEXT_COLOR: Record<TodoStatus, string> = { pending: theme.text, in_progress: theme.textBright, completed: theme.textDim }
+const TEXT_COLOR: Record<TodoStatus, string> = {
+  get pending() { return theme.text }, get in_progress() { return theme.textBright }, get completed() { return theme.textDim },
+}
 
 /** The header's target: the step in progress, else the next open one. */
 export function currentTodo(todos: TodoItem[]): string {

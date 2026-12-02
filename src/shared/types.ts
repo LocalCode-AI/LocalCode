@@ -16,6 +16,11 @@ export interface LLMConfig {
   toolMode?: 'auto' | 'native' | 'text'
   /** Model to use in plan / debug mode instead of `model` (build mode). */
   modeModels?: Partial<Record<'plan' | 'debug', string>>
+  /**
+   * Reasoning models: think or not (or how much). 'auto' (default) leaves it to
+   * the server. The default for new chats; each chat can change its own.
+   */
+  thinking?: import('../llm/thinking').ThinkingSetting
 }
 
 /** What one streamed completion returns. */
@@ -88,7 +93,8 @@ export interface ToolResult {
 
 export interface AppConfig {
   llm: LLMConfig
-  theme: 'dark'
+  /** The terminal's colours: dark, light, contrast or one of yours from ~/.localcode/themes (/theme). */
+  theme: string
   fontSize: number
   shell: string
   workspaceDir: string
@@ -104,7 +110,14 @@ export interface AppConfig {
     mouse?: boolean
     /** Terminal bell when a task is done or a permission question waits. */
     bell?: boolean
+    /** Vim keys in the prompt (normal and insert mode). Off unless turned on. */
+    vimMode?: boolean
   }
+  /**
+   * The line under the prompt: false turns it off, a command (your own, from
+   * this file only) replaces the built-in one with its first line of output.
+   */
+  statusLine?: boolean | { enabled?: boolean; type?: 'command'; command?: string; timeoutMs?: number }
   /** Discord status ("Rich Presence"). Off unless turned on. */
   discord?: { enabled?: boolean }
   /** Look for a new version at start. Unset means on. */
@@ -122,6 +135,11 @@ export interface AppConfig {
   context?: {
     /** Summarize it before the next prompt once the context window is nearly full. Unset means on. */
     autoCompact?: boolean
+  }
+  /** Threads of a coordinator chat (src/agent/threads.ts). */
+  threads?: {
+    /** LocalCode threads that run at once. Default 1: a local model serves one request at a time. */
+    parallel?: number
   }
   /** MCP servers whose tools the agent gets, by name (Claude Code's format: command/args/env or url/headers). */
   mcpServers?: Record<string, unknown>
@@ -146,6 +164,22 @@ export interface AppConfig {
   }
   /** Permission rules: deny, then ask, then allow, by tool and command (security/permissionRules). */
   permissions?: { allow?: string[]; ask?: string[]; deny?: string[] }
+  /** Dictation through your own Whisper server (src/voice). Off until `url` is set. */
+  voice?: {
+    /** The server, OpenAI compatible (/v1/audio/transcriptions). */
+    url?: string
+    /** The model name the server knows. Default whisper-1. */
+    model?: string
+    /** auto, de or en. */
+    language?: string
+  }
+}
+
+/** One step of a subagent, as its task step shows it. */
+export interface SubStep {
+  toolCall: ToolCall
+  /** Set once it finished; the output is cut short (the row shows a summary). */
+  result?: ToolResult
 }
 
 export interface AgentMessage {
@@ -160,8 +194,13 @@ export interface AgentMessage {
   durationMs?: number
   /** Generation speed of the answer, in tokens per second. */
   tokensPerSec?: number
+  /** A turn's end: the prompt tokens the server read and the model that ran, for /usage. */
+  inputTokens?: number
+  model?: string
   /** Your message: the key of where it began, for /rewind (this run of the app only). */
   turn?: string
+  /** A task step (agent/subagents.ts): the subagent's own steps, in order. */
+  subSteps?: SubStep[]
   debugInfo?: {
     iteration?: number
     tokens?: number

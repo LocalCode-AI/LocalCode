@@ -81,13 +81,15 @@ interface Props {
   nativeTools: boolean | null
   /** Instruction files sent with each task. */
   rules: string[]
+  /** Commands running in the background (/jobs). */
+  background?: number
 }
 
 /**
  * The session sheet on the right of wide terminals: what this session is
  * about, then its vital numbers as a spec sheet, then what it changed.
  */
-export const Sidebar: React.FC<Props> = ({ width, height, messages, contextTokens, contextLimit, model, provider, mode, nativeTools, rules }) => {
+export const Sidebar: React.FC<Props> = ({ width, height, messages, contextTokens, contextLimit, model, provider, mode, nativeTools, rules, background = 0 }) => {
   const inner = width - 4 // rule + padding
   const firstPrompt = messages.find((m) => m.type === 'text' && m.content.startsWith('> '))
   const title = firstPrompt ? firstPrompt.content.slice(2).trim() : 'New session'
@@ -143,6 +145,7 @@ export const Sidebar: React.FC<Props> = ({ width, height, messages, contextToken
           valueColor={rules.length ? theme.textMuted : theme.textFaint}
         />
         <Leader label="steps" value={String(steps)} width={inner} />
+        {background > 0 && <Leader label="background" value={`${background} running · /jobs`} width={inner} valueColor={theme.primary} />}
         <Leader label="context" value={contextText} width={inner} valueColor={contextColor} />
         {share !== null && <ContextBar share={share} width={inner} color={contextColor} />}
       </Box>

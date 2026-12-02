@@ -272,6 +272,56 @@ class FileHistory {
     return out
   }
 
+  /**
+   * Every file the chat's turns changed, with its content from before the
+   * first of them (src/agent/chatChanges.ts shows what the chat changed).
+   * `before`: null when the file did not exist, 'unavailable' when it was not
+   * kept (too large, a folder, its blob lost). `incomplete`: older turns fell
+   * off, so the oldest content on record may not be the very first.
+   */
+  baselines(owner: string | undefined): { files: Array<{ path: string; before: Buffer | null | 'unavailable' }>; incomplete: boolean } {
+    if (!owner || !OWNER_RE.test(owner)) return { files: [], incomplete: false }
+    try {
+      this.settle(owner)
+      const l = this.log(owner)
+      const first = new Map<string, FileEntry>()
+      for (const t of [...l.turns].sort((a, b) => a.seq - b.seq)) {
+        for (const f of t.files) if (!first.has(keyOf(f.path))) first.set(keyOf(f.path), f)
+      }
+      const files: Array<{ path: string; before: Buffer | null | 'unavailable' }> = []
+      for (const f of first.values()) {
+        if (f.skipped) { files.push({ path: f.path, before: 'unavailable' }); continue }
+        if (f.before === null) { files.push({ path: f.path, before: null }); continue }
+        let data: Buffer | 'unavailable' = 'unavailable'
+        if (HASH_RE.test(f.before)) { try { data = fs.readFileSync(path.join(ownerDir(owner), 'blobs', f.before)) } catch { /* lost */ } }
+        files.push({ path: f.path, before: data })
+      }
+      return { files, incomplete: l.dropped > 0 }
+    } catch {
+      return { files: [], incomplete: false }
+    }
+  }
+
+  /**
+   * LocalCode wrote `p` for the chat between turns (you reverted a change in
+   * the changes view): what is there now counts as what LocalCode left, so a
+   * later rewind does not take it for a change of someone else's.
+   */
+  noteWritten(owner: string | undefined, p: string): void {
+    if (!owner || !OWNER_RE.test(owner)) return
+    try {
+      const l = this.log(owner)
+      const key = keyOf(p)
+      let last: FileEntry | undefined
+      for (const t of [...l.turns].sort((a, b) => a.seq - b.seq)) {
+        for (const f of t.files) if (keyOf(f.path) === key) last = f
+      }
+      if (!last) return
+      last.after = hashNow(last.path)
+      this.save(owner)
+    } catch { /* best effort */ }
+  }
+
   /** The chat is gone: so are its checkpoints. */
   drop(owner: string): void {
     if (!OWNER_RE.test(owner)) return

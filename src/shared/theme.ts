@@ -22,7 +22,15 @@ const RED = '#EE7D7D'
 const BRASS = '#E0B868'
 const ROSE = '#EE98AE'
 
-export const theme = {
+/**
+ * The original look, for a dark terminal. The other themes (light, high
+ * contrast, your own from ~/.localcode/themes) are worked out in themes.ts
+ * and swapped in with applyPalette(); components read `theme` at render time.
+ */
+export const DARK_PALETTE = {
+  /** The terminal ground this palette is made for. Never painted: the terminal keeps its own. */
+  ground: '#0D1015',
+
   // ── Accent / brand ──────────────────────────────────────────────────────────
   primary: BLUE,
   primaryBright: BLUE_SOFT,
@@ -71,6 +79,10 @@ export const theme = {
   violetBorder: '#3F3A52',
   violetPale: '#E4DCFB',
 
+  // ── Modes: the caret and the mode name (build uses primary) ─────────────────
+  modePlan: SEA,
+  modeDebug: ROSE,
+
   // ── Surfaces ────────────────────────────────────────────────────────────────
   /** Raised panel: the prompt and your messages sit on it. */
   panel: '#1C1E24',
@@ -106,9 +118,24 @@ export const theme = {
   thread: '#3A3F48',
   /** Wordmark — the "local" half; "code" uses the brand blue. */
   logo: '#D3D5DA',
-} as const
+}
+
+/** Every colour a theme sets, by the name components use. */
+export type Palette = { [K in keyof typeof DARK_PALETTE]: string }
+
+/** The colours in use: the dark palette until applyPalette() swaps another in. */
+export const theme: Palette = { ...DARK_PALETTE }
 
 export type Mode = 'build' | 'plan' | 'debug'
+
+/** The mode colours for the palette in use. */
+function modeColorsOf(p: Palette) {
+  return {
+    build: { accent: p.primary, border: p.border, badgeBg: p.primaryDeep, badgeFg: p.primaryPale, label: 'build' },
+    plan: { accent: p.modePlan, border: p.border, badgeBg: p.successBadgeBg, badgeFg: p.successBright, label: 'plan' },
+    debug: { accent: p.modeDebug, border: p.border, badgeBg: p.violetDeep, badgeFg: p.violetPale, label: 'debug' },
+  }
+}
 
 // Per-mode colours: only the caret and the mode name in the footer use them.
 export const modeColors: Record<Mode, {
@@ -117,28 +144,12 @@ export const modeColors: Record<Mode, {
   badgeBg: string     // (kept for components that still draw a badge)
   badgeFg: string
   label: string       // mode name as shown
-}> = {
-  build: {
-    accent: BLUE,
-    border: theme.border,
-    badgeBg: BLUE_DEEP,
-    badgeFg: theme.primaryPale,
-    label: 'build',
-  },
-  plan: {
-    accent: SEA,
-    border: theme.border,
-    badgeBg: theme.successBadgeBg,
-    badgeFg: theme.successBright,
-    label: 'plan',
-  },
-  debug: {
-    accent: ROSE,
-    border: theme.border,
-    badgeBg: theme.violetDeep,
-    badgeFg: theme.violetPale,
-    label: 'debug',
-  },
+}> = modeColorsOf(theme)
+
+/** Puts a palette in use. Everything drawn from now on takes its colours. */
+export function applyPalette(p: Palette): void {
+  Object.assign(theme, p)
+  Object.assign(modeColors, modeColorsOf(theme))
 }
 
 // ── Spacing scale ─────────────────────────────────────────────────────────────
