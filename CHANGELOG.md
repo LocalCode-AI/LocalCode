@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.15.0](https://github.com/LocalCode-AI/LocalCode/compare/localcode-agent-v0.14.1...localcode-agent-v0.15.0) (2026-12-06)
+
+
+### ✨ Features
+
+* Accept edits per chat for ACP clients (_localcode/acceptEdits): file changes inside the chat's folder go through without asking, while commands, the web, MCP tools, dangerous steps and files outside the folder still ask ([e5cc7e0](https://github.com/LocalCode-AI/LocalCode/commit/e5cc7e00c9f1799615036efccf6eaee206a9551f))
+* ACP clients can make, edit and delete your own subagents (_localcode/subagents/list, save, delete), in the same files the agent reads ([e5cc7e0](https://github.com/LocalCode-AI/LocalCode/commit/e5cc7e00c9f1799615036efccf6eaee206a9551f))
+* ACP clients can test the connection to every model server: whether it answers, how fast, how many models and whether it has the chosen one (_localcode/server/test) ([e5cc7e0](https://github.com/LocalCode-AI/LocalCode/commit/e5cc7e00c9f1799615036efccf6eaee206a9551f))
+* Answer style in /settings: default, concise, explanatory, or learning, which leaves at most two small marked pieces for you to write ([e5cc7e0](https://github.com/LocalCode-AI/LocalCode/commit/e5cc7e00c9f1799615036efccf6eaee206a9551f))
+* Claude Code's subagents show as LocalCode's own: each one's steps hang under the call that started it, live and in sessions opened from the terminal ([e5cc7e0](https://github.com/LocalCode-AI/LocalCode/commit/e5cc7e00c9f1799615036efccf6eaee206a9551f))
+* Dictation uses the desktop app's own speech recognition when no transcription server is set ([e5cc7e0](https://github.com/LocalCode-AI/LocalCode/commit/e5cc7e00c9f1799615036efccf6eaee206a9551f))
+* Several model servers work as one: put more under "more servers" in /settings (for example http://mac-mini.local:11434), and each request goes to one that has the model and the least to do; a server that is off is left out until it answers again ([e5cc7e0](https://github.com/LocalCode-AI/LocalCode/commit/e5cc7e00c9f1799615036efccf6eaee206a9551f))
+* The desktop app's advent calendar installs its gifts through the agent, each only after you agreed (_localcode/advent/install), and counts your commits of the year in the folders you worked in (_localcode/advent/year) ([e5cc7e0](https://github.com/LocalCode-AI/LocalCode/commit/e5cc7e00c9f1799615036efccf6eaee206a9551f))
+* The model list shows the models of every server, and a request that could not reach one server goes to the next before any of the answer came ([e5cc7e0](https://github.com/LocalCode-AI/LocalCode/commit/e5cc7e00c9f1799615036efccf6eaee206a9551f))
+
+
+### 🐛 Bug Fixes
+
+* A setting that refuses a value, such as an address that is none, says why ([e5cc7e0](https://github.com/LocalCode-AI/LocalCode/commit/e5cc7e00c9f1799615036efccf6eaee206a9551f))
+* The Discord status works in the desktop app, and it shows up when Discord starts after LocalCode ([e5cc7e0](https://github.com/LocalCode-AI/LocalCode/commit/e5cc7e00c9f1799615036efccf6eaee206a9551f))
+
+
+### 📖 Documentation
+
+* The README covers several servers, the answer style, accept edits, subagents in the desktop app, its dictation and the Discord status ([e5cc7e0](https://github.com/LocalCode-AI/LocalCode/commit/e5cc7e00c9f1799615036efccf6eaee206a9551f))
+
 ## [0.14.1](https://github.com/LocalCode-AI/LocalCode/compare/localcode-agent-v0.14.0...localcode-agent-v0.14.1) (2026-12-02)
 
 
