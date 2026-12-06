@@ -18,6 +18,7 @@ import { localcodeHome } from '../shared/home'
 import { fromAgent } from '../shared/prompts'
 import { hubMcpServer } from '../hub/mcp'
 import { RpcPeer } from './rpc'
+import { markSubagents } from './foreignSubagents'
 
 export const AGENT_TITLES: Record<ForeignKind, string> = {
   claude: 'Claude Code',
@@ -209,6 +210,8 @@ export class AgentChat {
   private last: string | null = null
   private cancels = 0
   private muted = false
+  /** The subagents this agent started, by the call that started each (foreignSubagents.ts). */
+  private subagents = new Map<string, string>()
   private disposed = false
   private hubName: string
   /** The answer of the human's turn so far, for other agents reading this chat. */
@@ -520,10 +523,13 @@ export class AgentChat {
     if (!u || typeof u.sessionUpdate !== 'string') return
     // Its modes are its own (default, plan, ...), not LocalCode's build, plan and debug.
     if (u.sessionUpdate === 'current_mode_update') return
+    // A subagent's steps hang under its call, as LocalCode's own do (foreignSubagents.ts).
+    const marked = markSubagents(u, this.subagents)
+    if (!marked) return
     if (this.delivered && u.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text') this.delivered.answer += String(u.content.text ?? '')
     if (u.sessionUpdate === 'agent_message_chunk' && u.content?.type === 'text' && !this.delivered) this.lastText += String(u.content.text ?? '')
-    this.record(u)
-    this.host.update(this.id, u)
+    this.record(marked)
+    this.host.update(this.id, marked)
   }
 
   private async permission(p: any): Promise<unknown> {

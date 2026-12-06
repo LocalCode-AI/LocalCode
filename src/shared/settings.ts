@@ -11,6 +11,7 @@ import { THINKING_SETTINGS, chatThinking, isThinkingSetting } from '../llm/think
 import { applyThemeSetting, currentTheme, themeNames } from './themes'
 import { VOICE_LANGUAGES, voiceAddressProblem, voiceOf } from '../voice/transcribe'
 import { readMemory } from '../agent/globalMemory'
+import { ANSWER_STYLES } from './prompts'
 
 export type SettingKind = 'toggle' | 'choice' | 'number' | 'text' | 'action'
 
@@ -60,6 +61,21 @@ const threadsParallel = (c: AppConfig) => {
 
 const DEFAULT_URL = DEFAULT_URLS
 
+/** The more servers as typed: addresses separated by commas or spaces, http(s) only, each once, at most 8. */
+export function parseServers(text: string): string[] | undefined {
+  const out: string[] = []
+  for (const part of text.split(/[\s,;]+/)) {
+    const u = part.trim().replace(/\/+$/, '')
+    if (!u) continue
+    let url: URL
+    try { url = new URL(u) } catch { throw new Error(`${u.slice(0, 60)} is not an address. Write it like http://mac-mini.local:11434`) }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error(`${u.slice(0, 60)} is not an http address.`)
+    if (!out.some((x) => x.toLowerCase() === u.toLowerCase())) out.push(u)
+  }
+  if (out.length > 8) throw new Error('At most 8 more servers.')
+  return out.length ? out : undefined
+}
+
 export const SETTINGS: SettingDef[] = [
   // ── Model ──────────────────────────────────────────────────────────────────
   {
@@ -89,6 +105,16 @@ export const SETTINGS: SettingDef[] = [
     show: (c) => c.llm.baseURL || DEFAULT_URL[c.llm.provider] || '(default)',
     raw: (c) => c.llm.baseURL || DEFAULT_URL[c.llm.provider] || '',
     set: (cm, v) => cm.setLLM({ baseURL: String(v).trim() || undefined }),
+  },
+  {
+    id: 'servers',
+    group: 'Model and server',
+    label: 'more servers',
+    hint: 'More servers of the same kind, separated by commas (for example http://mac-mini.local:11434). Each request goes to one that has the model and the least to do; one that is off is left out',
+    kind: 'text',
+    show: (c) => (c.llm.servers ?? []).join(', ') || 'none',
+    raw: (c) => (c.llm.servers ?? []).join(', '),
+    set: (cm, v) => cm.setLLM({ servers: parseServers(String(v)) }),
   },
   {
     id: 'model',
@@ -134,6 +160,17 @@ export const SETTINGS: SettingDef[] = [
     show: (c) => c.llm.toolMode ?? 'auto',
     raw: (c) => c.llm.toolMode ?? 'auto',
     set: (cm, v) => cm.setLLM({ toolMode: String(v) as 'auto' | 'native' | 'text' }),
+  },
+  {
+    id: 'style',
+    group: 'Model and server',
+    label: 'answer style',
+    hint: 'How the agent answers: default, concise (short, to the point), explanatory (says why as it works) or learning (leaves small pieces for you to write)',
+    kind: 'choice',
+    choices: [...ANSWER_STYLES],
+    show: (c) => (c as { style?: string }).style ?? 'default',
+    raw: (c) => (c as { style?: string }).style ?? 'default',
+    set: (cm, v) => cm.set({ style: String(v) === 'default' ? undefined : String(v) } as never),
   },
   {
     id: 'thinking',

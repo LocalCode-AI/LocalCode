@@ -256,12 +256,57 @@ const resultText = (c: unknown): string => typeof c === 'string' ? c
 
 const text = (t: string) => ({ type: 'text', text: t })
 
+/** Steps of one subagent's own transcript at most, so a long one does not crowd out the chat. */
+const SUBAGENT_STEPS = 200
+
 async function claudeTranscript(path: string, cwd: string): Promise<Update[]> {
+  return withSubagents(await claudeSteps(path, cwd, false), path, cwd)
+}
+
+/**
+ * Claude Code keeps each subagent's transcript next to the session (`<session>/subagents`), with a
+ * `.meta.json` naming the call that started it and its type. Its steps go under that call, marked
+ * as LocalCode marks its own subagents' steps, so the app draws them as a branch.
+ */
+async function withSubagents(out: Update[], path: string, cwd: string): Promise<Update[]> {
+  const dir = join(path.replace(/\.jsonl$/i, ''), 'subagents')
+  let names: string[]
+  try { names = readdirSync(dir) } catch { return out }
+  const calls = new Map<string, Update>()
+  for (const u of out) if (u.sessionUpdate === 'tool_call' && typeof u.toolCallId === 'string') calls.set(u.toolCallId, u)
+  const branches = new Map<string, Update[]>()
+  for (const n of names) {
+    if (!/^agent-[\w-]+\.meta\.json$/.test(n)) continue
+    let meta: any
+    try { meta = JSON.parse(readFileSync(join(dir, n), 'utf8')) } catch { continue }
+    const call = typeof meta?.toolUseId === 'string' ? meta.toolUseId : ''
+    const head = calls.get(call)
+    if (!head) continue
+    // eslint-disable-next-line no-control-regex
+    const type = String(meta.agentType ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 40) || 'subagent'
+    head._meta = { localcode: { subagent: type } }
+    let steps: Update[]
+    try { steps = await claudeSteps(join(dir, n.replace(/\.meta\.json$/, '.jsonl')), cwd, true) } catch { continue }
+    const own = steps.filter((u) => u.sessionUpdate === 'tool_call' || u.sessionUpdate === 'tool_call_update').slice(-SUBAGENT_STEPS)
+    branches.set(call, own.map((u) => ({ ...u, _meta: { localcode: { parent: call, subagent: type } } })))
+  }
+  if (!branches.size) return out
+  const merged: Update[] = []
+  for (const u of out) {
+    merged.push(u)
+    const b = u.sessionUpdate === 'tool_call' && typeof u.toolCallId === 'string' ? branches.get(u.toolCallId) : undefined
+    if (b) merged.push(...b)
+  }
+  return merged
+}
+
+/** One Claude Code transcript as updates: the session's own lines, or (`sidechain`) a subagent's. */
+async function claudeSteps(path: string, cwd: string, sidechain: boolean): Promise<Update[]> {
   const out: Update[] = []
   const rl = createInterface({ input: createReadStream(path, { encoding: 'utf8' }), crlfDelay: Infinity })
   for await (const line of rl) {
     const o = parse(line)
-    if (!o || o.isSidechain) continue
+    if (!o || Boolean(o.isSidechain) !== sidechain) continue
     if (o.type === 'user') {
       const typed = claudeUserText(o)
       if (typed !== null) { out.push({ sessionUpdate: 'user_message_chunk', content: text(typed) }); continue }

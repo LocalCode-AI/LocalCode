@@ -19,7 +19,7 @@ import { ConfigManager } from '../config/ConfigManager'
 import { CommandGuard } from '../security/CommandGuard'
 import { addUserRule, permissionDecision, suggestRule } from '../security/permissionRules'
 import { MAX_AGENT_ITERATIONS } from '../shared/constants'
-import { CHAT_CONVERSATIONAL_PROMPT, CONVERSATIONAL_SYSTEM_PROMPT, chatSystemPrompt, subagentSystemPrompt, systemPrompt } from '../shared/prompts'
+import { CHAT_CONVERSATIONAL_PROMPT, CONVERSATIONAL_SYSTEM_PROMPT, chatSystemPrompt, styleSection, subagentSystemPrompt, systemPrompt } from '../shared/prompts'
 import { EXPLORE_TOOLS, TASK_TOOL, availableSubagents, clipReport, subagentAllows, subagentCatalog, subagentLimits, taskSchema, type SubagentDef } from './subagents'
 import { activateSkill, catalogBudget, enabledSkills, skillCatalog } from '../skills/skills'
 import { HUB_TOOLS, agentName, approveSend, checkStart, sendApproved } from '../hub/tools'
@@ -305,11 +305,13 @@ export class AgentRuntime extends EventEmitter {
     // Sized to the model's window once the app or the ACP server has learned it.
     const skills = skillCatalog(enabledSkills(chat ? null : workDir), catalogBudget(LLMRouter.knownContextLength(llm)))
     const hubOn = prefs(config).hub
+    // The answer style you chose (Settings), for the agent itself; a subagent reports as it always does.
+    const style = this.sub ? '' : styleSection((config as { style?: unknown }).style)
     const promptFor = (nativeTools: boolean) => chat
-      ? chatSystemPrompt({ native: nativeTools, skills, hub: hubOn, preferences: instructions.text })
+      ? chatSystemPrompt({ native: nativeTools, skills, hub: hubOn, preferences: instructions.text }) + style
       : this.sub
         ? this.subPrompt(nativeTools, instructions.text, toolNames()) + (nativeTools ? '' : pluginSection + mcpPromptSection(mcpTools))
-        : systemPrompt(mode, { native: nativeTools, instructions: instructions.text, skills, hub: hubOn, ...(subagents.length ? { subagents: subagentCatalog(subagents) } : {}) }) + (nativeTools ? '' : pluginSection + mcpPromptSection(mcpTools)) + (coordinator ? coordinatorSection(nativeTools) : '')
+        : systemPrompt(mode, { native: nativeTools, instructions: instructions.text, skills, hub: hubOn, ...(subagents.length ? { subagents: subagentCatalog(subagents) } : {}) }) + (nativeTools ? '' : pluginSection + mcpPromptSection(mcpTools)) + (coordinator ? coordinatorSection(nativeTools) : '') + style
     /** A chat's tools; the same test refuses any other call the model makes up. */
     const chatAllows = (name: string) => CHAT_TOOLS.has(name) && (hubOn || !HUB_TOOLS.has(name))
     const nativeTools: ToolSchema[] = [...toolsFor(

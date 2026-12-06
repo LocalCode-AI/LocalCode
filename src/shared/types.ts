@@ -4,6 +4,11 @@ export interface LLMConfig {
   provider: LLMProvider
   model: string
   baseURL?: string
+  /**
+   * More servers of the same kind (llm/pool.ts): a request goes to one that has the model and the
+   * least to do, and a server that is off is left out. Hostnames like mac-mini.local work too.
+   */
+  servers?: string[]
   /** openai-compatible only, sent as a bearer token; LOCALCODE_API_KEY wins. Never shown. */
   apiKey?: string
   temperature?: number

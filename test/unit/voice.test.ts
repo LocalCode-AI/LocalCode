@@ -220,6 +220,26 @@ describe('_localcode/voice', () => {
     expect(w.heard[0].fields).toEqual({ model: 'base', response_format: 'json', language: 'en' })
   })
 
+  it("uses the desktop app's bundled server when none is set, and only a loopback one of its shape", async () => {
+    const w = await whisper()
+    const port = new URL(w.url).port
+    const local = `http://127.0.0.1:${port}/inference`
+    const { client } = voicePeer({})
+    // The fake listens on its own path: the request reaches it either way, what counts is that it went out.
+    await client.request('_localcode/voice/transcribe', { id: 'v1', audio: b64(tone()), local }).catch(() => undefined)
+    expect(w.heard).toHaveLength(1)
+    for (const bad of ['http://192.168.1.5:8080/inference', 'http://127.0.0.1:80/v1/audio/transcriptions', 'https://127.0.0.1:1/inference', `${local}?x=1`]) {
+      await expect(client.request('_localcode/voice/transcribe', { id: `b${bad.length}`, audio: b64(tone()), local: bad }))
+        .rejects.toMatchObject({ data: { code: 'not_configured' } })
+    }
+    // A server you set wins over the bundled one.
+    const mine = await whisper()
+    const set = voicePeer({ voice: { url: mine.url } })
+    await set.client.request('_localcode/voice/transcribe', { id: 'v2', audio: b64(tone()), local }).catch(() => undefined)
+    expect(mine.heard).toHaveLength(1)
+    expect(w.heard).toHaveLength(1)
+  })
+
   it('refuses without a server, and tells the page why', async () => {
     const { client } = voicePeer({})
     await expect(client.request('_localcode/voice/transcribe', { id: 'v1', audio: b64(tone()) }))

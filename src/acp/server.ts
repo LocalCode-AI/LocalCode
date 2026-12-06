@@ -15,7 +15,7 @@ import { deleteChat, listChats, loadChat, renameChat, type ChatKind } from '../c
 import type { ChatEvent, ChatMode, DiffInfo, ErrorCode, PermissionChoice, QueueState, StopReason } from '../core/events'
 import { Presence, sessionTarget } from '../hub/presence'
 import { HUB_ERROR } from '../hub/types'
-import { LLMRouter } from '../llm/LLMRouter'
+import { DEFAULT_URLS, LLMRouter } from '../llm/LLMRouter'
 import { listCwdFiles, loadAttachment } from '../shared/attachments'
 import { SETTINGS } from '../shared/settings'
 import type { AppConfig, Attachment, LLMConfig } from '../shared/types'
@@ -40,6 +40,10 @@ import { registerContext } from './context'
 import { registerUsage } from './usage'
 import { registerSearch } from './search'
 import { registerMemory } from './memory'
+import { registerAdvent } from './advent'
+import { registerSubagents } from './subagentFiles'
+import { AcceptEdits, acceptsEdit } from './acceptEdits'
+import { DiscordStatus } from './discord'
 import { conflictText, usableCommands } from '../skills/customCommands'
 import { registerJobs } from './jobs'
 import { queueNotice, registerQueue } from './queue'
@@ -509,6 +513,9 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
   const peer = new RpcPeer(input, output, { newClientOn: 'initialize' })
   const asks = new ClientAsks((params) => peer.request<any>('session/request_permission', params))
   const turns = new TurnWatch(() => peer.generation)
+  // The Discord status, while it is on: what runs, in which folder (src/acp/discord.ts).
+  const discord = new DiscordStatus()
+  discord.sync()
   /** The client generation that last asked for the chat list (see _localcode/chats/list). */
   let listedFor = 0
   /** Tells a client that loads a chat what still runs in it, and asks it again what still waits. */
@@ -543,6 +550,16 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
   }
 
   const update = (sessionId: string, u: Update) => peer.notify('session/update', { sessionId, update: u })
+
+  // Accept edits per chat (src/acp/acceptEdits.ts): set or read; never stored.
+  const acceptEdits = new AcceptEdits()
+  peer.onRequest('_localcode/acceptEdits', (p: any) => {
+    const live = need(p?.sessionId)
+    if (p?.on === undefined) return { on: acceptEdits.has(live.session.id) }
+    if (typeof p.on !== 'boolean') throw badParams('on is true or false')
+    if (live.session.kind === 'chat') throw badParams('A quick chat changes no files.')
+    return { on: acceptEdits.set(live.session.id, p.on) }
+  })
 
   // Chats with Claude Code, Codex and the other agents, by chat id.
   const agentChats = new Map<string, AgentChat>()
@@ -601,6 +618,8 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
       // An automation's run answers what its own list allows; everything else is asked as always.
       const allowed = automationAllow.get(session.id)
       if (allowed && allowsWithoutAsking(allowed, e)) return session.answerPermission(e.id, 'allow')
+      // Accept edits, as in Claude Code: a file change inside the chat's folder goes through (acceptEdits.ts).
+      if (session.kind !== 'chat' && acceptEdits.has(session.id) && acceptsEdit(e, session.cwd)) return session.answerPermission(e.id, 'allow')
       const options = permissionOptions(e)
       asks.ask({
         sessionId: session.id,
@@ -760,9 +779,11 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
     // Its end is sent as _localcode/turn end when the client now there did not ask it (reattach).
     const id = typeof p?.sessionId === 'string' && (isAgentChatId(p.sessionId) || sessions.has(p.sessionId)) ? p.sessionId : null
     const watched = id ? turns.start(id) : null
+    if (id) discord.start(id, sessions.get(id)?.session.cwd ?? agentChats.get(id)?.cwd)
     try {
       return await promptRequest(p)
     } finally {
+      if (id) discord.end(id)
       if (id && watched && turns.end(watched)) peer.notify('_localcode/turn', { sessionId: id, state: 'end' })
       // Nothing runs there any more: a question no client answered is over.
       if (id && !(sessions.get(id)?.session.busy || agentChats.get(id)?.busy)) asks.drop(id)
@@ -999,10 +1020,17 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
     }
     if (def.id === 'model') throw badParams('Use _localcode/models/set')
     if (def.kind === 'action' || !def.set) throw badParams(`${def.id} cannot be set this way`)
-    def.set(cm(), settingValue(def.id, p?.value))
+    try {
+      def.set(cm(), settingValue(def.id, p?.value))
+    } catch (e) {
+      // A value the setting refuses (an address that is none): the reason, for the user.
+      if (e instanceof Error) throw badParams(e.message)
+      throw e
+    }
     if (def.id === 'hub') presence.refresh()
+    if (def.id === 'discord') discord.sync()
     // Another server, address or default: the thinking switch of every chat may change.
-    if (def.id === 'provider' || def.id === 'url' || def.id === 'thinking') thinking.announceAll()
+    if (def.id === 'provider' || def.id === 'url' || def.id === 'servers' || def.id === 'thinking') thinking.announceAll()
     return settingsView(cm().get())
   })
 
@@ -1136,6 +1164,17 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
 
   peer.onRequest('_localcode/models/list', () => modelList())
 
+  // The connection test of the desktop app: each server, whether it answers, how fast, its models.
+  peer.onRequest('_localcode/server/test', async () => {
+    const llm = cm().get().llm
+    const urls = LLMRouter.servers(llm).map((u) => u || DEFAULT_URLS[llm.provider] || '')
+    const servers = await Promise.all(urls.map(async (url) => {
+      const r = await LLMRouter.testServer({ provider: llm.provider, baseURL: url, apiKey: llm.apiKey })
+      return { url, ok: r.ok, ms: r.ms, models: r.models.length, hasModel: r.models.includes(llm.model) }
+    }))
+    return { provider: llm.provider, model: llm.model, servers }
+  })
+
   peer.onRequest('_localcode/models/set', (p: any) => {
     if (typeof p?.model !== 'string' || !p.model.trim()) throw badParams('model is required')
     const mode = p?.mode
@@ -1261,6 +1300,8 @@ export function startAcpServer(input: NodeJS.ReadableStream, output: NodeJS.Writ
   // Full text search over every chat, and your notes for every project (src/acp/search.ts, src/acp/memory.ts).
   const search = registerSearch(peer, { flush: () => { for (const live of sessions.values()) live.session.flush() } })
   registerMemory(peer)
+  registerAdvent(peer)
+  registerSubagents(peer)
   // ── a goal the agent works toward over many turns (src/acp/goal.ts) ──
   registerGoal(peer, { session: (id) => sessions.get(id)?.session ?? null, isAgentChat: isAgentChatId })
 

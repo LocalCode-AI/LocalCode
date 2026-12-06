@@ -105,7 +105,7 @@ For a wide search or a question that needs many files read, the agent hands the 
 
 On the thread a subagent is an indented branch with its own steps. Once it is done the branch folds back into its row and the report shows. A subagent never starts another one, stops after 25 steps or 10 minutes, and stops with the turn. `/context` counts only what reaches the main chat.
 
-Your own subagents are Markdown files in `~/.localcode/agents` (a project's in `.localcode/agents`, only in a folder you trust):
+Your own subagents are Markdown files in `~/.localcode/agents` (a project's in `.localcode/agents`, only in a folder you trust). The desktop app makes, edits and deletes yours under Skills, Subagents, and writes the same files (ACP: `_localcode/subagents/list`, `save`, `delete`):
 
 ```markdown
 ---
@@ -130,6 +130,8 @@ Without `tools` a subagent may only look; `tools: all` gives it the agent's tool
 - **Side questions.** `/btw <question>` asks about the chat in a card over the prompt, even while the agent works. No tools, and neither the question nor the answer joins the chat.
 - **Fork a chat.** `/fork` (or `/branch`) goes on in a copy of the conversation; the original stays as a saved session.
 - **Plan mode** (`tab`) reads your code and writes a plan without changing anything. Say *"go"* and it builds.
+- **Accept edits** in the desktop app (the switch under the prompt), as in Claude Code: file changes inside the chat's folder go through without the card, for that chat and as long as the agent runs. Commands, the web, MCP tools, dangerous steps, files outside the folder and every step another agent asked for still ask (ACP: `_localcode/acceptEdits`).
+- **Answer style** in `/settings`: default, concise (short and to the point), explanatory (says why as it works) or learning (leaves at most two small, marked pieces for you to write).
 
 ### It knows your project
 
@@ -209,7 +211,7 @@ Your LocalCode chats can message each other, and so can Claude Code, Codex and o
 
 `localcode acp` runs LocalCode as an [Agent Client Protocol](https://agentclientprotocol.com) agent over stdio. The LocalCode desktop app runs on it, and editors that speak ACP, such as Zed, can use it too. The desktop app also has quick chats: no project folder, just questions, answers and web searches. A quick chat never touches your files.
 
-The desktop app can also chat with Claude Code, Codex, Gemini CLI and opencode. LocalCode starts each one through its ACP adapter in the folder you pick and passes the chat on. Its permission questions come to you, and the chat stays in your list. Other agents on your computer can message it too, and it can message them: every agent LocalCode starts gets `agents_list`, `agent_send` and `agent_read` as its own tools (`localcode agents mcp`), so Claude Code can ask Codex for a review and get the answer back. The desktop app also finds every Claude Code, Codex, Gemini CLI and opencode session on your computer, from the terminal, the desktop apps or an editor, and opens any of them as a chat. It only reads them (opencode's database too, opened read only). A session still open in a terminal keeps coming in: the chat shows each new step as it happens there, until you write in the app yourself. A chat that another agent starts is named after its first message.
+The desktop app can also chat with Claude Code, Codex, Gemini CLI and opencode. LocalCode starts each one through its ACP adapter in the folder you pick and passes the chat on. Its permission questions come to you, and the chat stays in your list. Other agents on your computer can message it too, and it can message them: every agent LocalCode starts gets `agents_list`, `agent_send` and `agent_read` as its own tools (`localcode agents mcp`), so Claude Code can ask Codex for a review and get the answer back. The desktop app also finds every Claude Code, Codex, Gemini CLI and opencode session on your computer, from the terminal, the desktop apps or an editor, and opens any of them as a chat. It only reads them (opencode's database too, opened read only). A session still open in a terminal keeps coming in: the chat shows each new step as it happens there, until you write in the app yourself. A chat that another agent starts is named after its first message. Claude Code's subagents show as LocalCode's own do: each one's steps hang under the call that started it, live and in sessions opened from the terminal.
 
 ### In scripts and CI
 
@@ -257,7 +259,7 @@ The line under the prompt shows the model, the branch, how full the context is a
 
 ### Dictation with your own Whisper server
 
-Speak instead of typing: the audio goes to a speech server you run yourself and the text lands in the prompt, not sent. Any server with the OpenAI endpoint `/v1/audio/transcriptions` works: [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (its `whisper-server` answers on `/inference`, so set `http://127.0.0.1:8080/inference`), [speaches](https://github.com/speaches-ai/speaches) (faster-whisper-server) or LocalAI. Set it in `/settings` under Integrations: **transcription server** (for example `http://127.0.0.1:8080`; a bare address gets `/v1/audio/transcriptions`, a full path such as whisper.cpp's `/inference` is kept), **transcription model** (the name your server knows, `whisper-1` if empty) and **dictation language** (`auto`, `de` or `en`). Nothing is downloaded and nothing goes to the cloud: the audio is sent to that one address (redirects are not followed), kept in memory only and never saved.
+Speak instead of typing: the audio goes to a speech server you run yourself and the text lands in the prompt, not sent. The desktop app needs none: it brings [whisper.cpp](https://github.com/ggml-org/whisper.cpp) and the Whisper base model and starts them on 127.0.0.1 on the first dictation (a server you set wins). Any server with the OpenAI endpoint `/v1/audio/transcriptions` works: [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (its `whisper-server` answers on `/inference`, so set `http://127.0.0.1:8080/inference`), [speaches](https://github.com/speaches-ai/speaches) (faster-whisper-server) or LocalAI. Set it in `/settings` under Integrations: **transcription server** (for example `http://127.0.0.1:8080`; a bare address gets `/v1/audio/transcriptions`, a full path such as whisper.cpp's `/inference` is kept), **transcription model** (the name your server knows, `whisper-1` if empty) and **dictation language** (`auto`, `de` or `en`). Nothing is downloaded and nothing goes to the cloud: the audio is sent to that one address (redirects are not followed), kept in memory only and never saved.
 
 In the terminal, `/voice` starts recording and `/voice` again stops it; `/voice cancel` drops it. It records with [SoX](https://sourceforge.net/projects/sox/) (`sox` on PATH; on Windows for example `winget install ChrisBagwell.SoX`) or, on macOS and Linux, with ffmpeg; without one `/voice` says what to install. The line above the prompt shows the time and how to stop. In the desktop app the mic button in the composer (or `Ctrl+Shift+D`) does the same (ACP: `_localcode/voice/transcribe`, `_localcode/voice/result`, `_localcode/voice/cancel`, `_localcode/voice/status`).
 
@@ -330,6 +332,8 @@ Each mode can use its own model: plan with a big one, build with a fast one. Swi
 **OpenAI compatible server** (llama.cpp's `llama-server`, vLLM, Jan, LocalAI and anything else with `/v1/chat/completions`): pick **OpenAI compatible** as the server in `/settings`, or run `/config provider openai-compatible`. The address starts at `http://localhost:8080/v1`, change it with `/config url <url>`. Models come from the server's `/v1/models`. For llama.cpp, start it with `--jinja` so native tool calls work. If the server wants an API key, set `LOCALCODE_API_KEY` in your environment, or `"apiKey"` under `"llm"` in `~/.localcode/config.json`. LocalCode never shows the key; `/doctor` only says whether one is set.
 
 LocalCode starts with Ollama on `localhost:11434`. `/settings` (or `/connect`) switches the server and its address, and `/model` picks the model. Settings live in `~/.localcode/config.json`.
+
+**Several computers as one.** Put more servers of the same kind under **more servers** in `/settings` (or `"servers"` under `"llm"` in the config file), for example your desktop's Ollama and the one on a Mac mini: `http://mac-mini.local:11434`. A name like `mac-mini.local` keeps working when the router hands out a new IP address. Each request goes to a server that has the model and has the fewest requests from LocalCode under way, so two chats, threads or a subagent work side by side on two computers. A server that does not answer is left out until it does again, and a request that could not reach one goes to the next before any of the answer came. The model list shows the models of all of them. On the other computer Ollama has to listen on the network: start it with `OLLAMA_HOST=0.0.0.0`. The desktop app has **Test connection** under the address: each server, whether it answers, how fast, and whether it has the model.
 
 </details>
 
@@ -770,7 +774,7 @@ The hub is on by default. Turn **Talk to other agents** off in `/settings` and n
 <details>
 <summary><b>Discord status</b></summary>
 
-LocalCode can show what it's doing in your Discord profile ("Thinking…", "Running agent") with the folder name. It is off by default; turn on **discord status** in `/settings`.
+LocalCode can show what it's doing in your Discord profile ("Thinking…", "Running agent") with the folder name. It is off by default; turn on **discord status** in `/settings`, or in the desktop app under Settings, Integrations, Discord. Discord may start after LocalCode: while the status is on, LocalCode looks for it again every half minute.
 
 </details>
 

@@ -128,6 +128,36 @@ describe('terminal sessions', () => {
     expect(JSON.stringify(u)).not.toContain('/clear')
   })
 
+  it("hangs a subagent's own steps under the call that started it, as LocalCode's own subagents", async () => {
+    const file = claudeFile([
+      { type: 'user', cwd, sessionId: CLAUDE_ID, message: { role: 'user', content: 'Find the parser' } },
+      { type: 'assistant', cwd, message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_agent', name: 'Agent', input: { subagent_type: 'Explore', description: 'Find it' } }] } },
+      { type: 'user', cwd, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_agent', content: 'It is in src/parse.ts' }] } },
+      { type: 'assistant', cwd, message: { role: 'assistant', content: [{ type: 'text', text: 'Found it.' }] } },
+    ])
+    const sub = join(file.replace(/\.jsonl$/, ''), 'subagents')
+    mkdirSync(sub, { recursive: true })
+    writeFileSync(join(sub, 'agent-a1.meta.json'), JSON.stringify({ agentType: 'Explore', toolUseId: 'toolu_agent' }))
+    writeFileSync(join(sub, 'agent-a1.jsonl'), [
+      { type: 'user', isSidechain: true, agentId: 'a1', message: { role: 'user', content: 'Find the parser' } },
+      { type: 'assistant', isSidechain: true, agentId: 'a1', message: { role: 'assistant', content: [{ type: 'text', text: 'SUBAGENT TALK' }, { type: 'tool_use', id: 'toolu_s1', name: 'Grep', input: { pattern: 'parse' } }] } },
+      { type: 'user', isSidechain: true, agentId: 'a1', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_s1', content: 'src/parse.ts' }] } },
+    ].map(line).join('\n') + '\n')
+    // A meta file for a call that is not in the session adds nothing.
+    writeFileSync(join(sub, 'agent-b2.meta.json'), JSON.stringify({ agentType: 'Plan', toolUseId: 'toolu_gone' }))
+    const old = (Date.now() - 3600_000) / 1000
+    utimesSync(file, old, old)
+    const u = (await readExternalSession('claude', CLAUDE_ID))!.updates
+    expect(u.map((x) => [x.sessionUpdate, x.toolCallId ?? null])).toEqual([
+      ['user_message_chunk', null], ['tool_call', 'toolu_agent'], ['tool_call', 'toolu_s1'], ['tool_call_update', 'toolu_s1'],
+      ['tool_call_update', 'toolu_agent'], ['agent_message_chunk', null],
+    ])
+    expect(u[1]._meta).toEqual({ localcode: { subagent: 'Explore' } })
+    expect(u[2]._meta).toEqual({ localcode: { parent: 'toolu_agent', subagent: 'Explore' } })
+    expect(u[3]).toMatchObject({ status: 'completed', _meta: { localcode: { parent: 'toolu_agent' } } })
+    expect(JSON.stringify(u)).not.toContain('SUBAGENT TALK')
+  })
+
   it('leaves a call open in a session still open in a terminal: it may be running', async () => {
     claudeFile(claudeLines())
     const u = (await readExternalSession('claude', CLAUDE_ID))!.updates

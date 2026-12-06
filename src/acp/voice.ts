@@ -54,6 +54,9 @@ const errorOf = (e: unknown) => {
   return { code: RPC.INTERNAL, message: v.message, data: { code: v.code } }
 }
 
+/** The desktop app's bundled whisper-server: loopback, a port, its /inference endpoint. */
+export const LOCAL_WHISPER = /^http:\/\/127\.0\.0\.1:\d{2,5}\/inference$/
+
 export function registerVoice(peer: RpcPeer, host: VoiceHost): { stop(): void } {
   const jobs = new Map<string, Job>()
   const now = host.now ?? Date.now
@@ -86,6 +89,10 @@ export function registerVoice(peer: RpcPeer, host: VoiceHost): { stop(): void } 
     if (!MIMES.has(mime)) throw refused(`mime must be one of: ${[...MIMES].join(', ')}`)
     const audio = audioOf(p)
     const v = voiceOf(host.config())
+    // The desktop app's own speech server (whisper.cpp, bundled), on this computer only. A server
+    // set in Settings wins; this one is only ever a loopback address of the shape the app starts.
+    const local = typeof p?.local === 'string' && LOCAL_WHISPER.test(p.local) ? p.local : null
+    if (!v.address && local) v.address = local
     if (!v.address) {
       throw { code: RPC.INVALID_PARAMS, message: 'Set a transcription server in Settings first (Integrations, Voice).', data: { code: 'not_configured' } }
     }
